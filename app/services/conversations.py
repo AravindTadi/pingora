@@ -1,0 +1,216 @@
+"""Customers, conversations and the message log."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models import (
+    Conversation,
+    ConversationStatus,
+    Customer,
+    Message,
+    MessageDirection,
+    MessageRole,
+)
+
+
+def normalize_phone(raw: str) -> str:
+    """WhatsApp ids are digits with country code; store E.164 (+15125550123)."""
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    return f"+{digits}"
+
+
+async def upsert_customer(
+    session: AsyncSession, tenant_id: uuid.UUID, *, wa_id: str, name: str | None = None
+) -> Customer:
+    phone = normalize_phone(wa_id)
+    customer = await session.scalar(
+        select(Customer).where(Customer.tenant_id == tenant_id, Customer.phone_e164 == phone)
+    )
+    if customer is None:
+        customer = Customer(tenant_id=tenant_id, phone_e164=phone, wa_id=wa_id, name=name, notes={})
+        session.add(customer)
+        await session.flush()
+    else:
+        if name and not customer.name:
+            customer.name = name
+        if customer.wa_id != wa_id:
+            customer.wa_id = wa_id
+    return customer
+
+
+async def get_or_open_conversation(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    restaurant_id: uuid.UUID,
+    customer: Customer,
+    channel: str,
+    channel_account_id: uuid.UUID | None,
+    idle_hours: int = 24,
+    now: datetime | None = None,
+) -> Conversation:
+    now = now or datetime.now(UTC)
+    conversation = await session.scalar(
+        select(Conversation)
+        .where(
+            Conversation.tenant_id == tenant_id,
+            Conversation.restaurant_id == restaurant_id,
+            Conversation.customer_id == customer.id,
+            Conversation.status == ConversationStatus.ACTIVE,
+        )
+        .order_by(Conversation.created_at.desc())
+        .limit(1)
+    )
+    if (
+        conversation
+        and conversation.last_inbound_at
+        and now - conversation.last_inbound_at > timedelta(hours=idle_hours)
+    ):
+        conversation.status = ConversationStatus.CLOSED
+        conversation = None
+    if conversation is None:
+        conversation = Conversation(
+            tenant_id=tenant_id,
+            restaurant_id=restaurant_id,
+            customer_id=customer.id,
+            channel=channel,
+            channel_account_id=channel_account_id,
+            status=ConversationStatus.ACTIVE,
+            state={},
+        )
+        session.add(conversation)
+        await session.flush()
+    return conversation
+
+
+async def get_conversation(session: AsyncSession, tenant_id: uuid.UUID, conversation_id: uuid.UUID) -> Conversation:
+    conversation = await session.scalar(
+        select(Conversation).where(Conversation.tenant_id == tenant_id, Conversation.id == conversation_id)
+    )
+    if conversation is None:
+        from app.services.errors import NotFoundError
+
+        raise NotFoundError("Conversation not found")
+    return conversation
+
+
+def record_inbound(
+    session: AsyncSession,
+    conversation: Conversation,
+    *,
+    text: str,
+    kind: str,
+    channel_message_id: str | None,
+    raw: dict[str, Any] | None = None,
+) -> Message:
+    message = Message(
+        tenant_id=conversation.tenant_id,
+        conversation_id=conversation.id,
+        direction=MessageDirection.INBOUND,
+        role=MessageRole.USER,
+        content={"text": text, "kind": kind, **({"raw": raw} if raw else {})},
+        channel_message_id=channel_message_id,
+    )
+    session.add(message)
+    conversation.last_inbound_at = datetime.now(UTC)
+    return message
+
+
+def record_outbound(
+    session: AsyncSession,
+    conversation: Conversation,
+    *,
+    text: str,
+    role: MessageRole = MessageRole.ASSISTANT,
+    buttons: list[dict[str, str]] | None = None,
+    channel_message_id: str | None = None,
+) -> Message:
+    message = Message(
+        tenant_id=conversation.tenant_id,
+        conversation_id=conversation.id,
+        direction=MessageDirection.OUTBOUND,
+        role=role,
+        content={"text": text, **({"buttons": buttons} if buttons else {})},
+        channel_message_id=channel_message_id,
+        processed_at=datetime.now(UTC),
+    )
+    session.add(message)
+    return message
+
+
+def record_llm_message(
+    session: AsyncSession,
+    conversation: Conversation,
+    llm_message: dict[str, Any],
+    *,
+    tokens_in: int | None = None,
+    tokens_out: int | None = None,
+) -> Message:
+    role = MessageRole(llm_message["role"]) if llm_message["role"] in ("user", "assistant") else MessageRole.SYSTEM
+    if role == MessageRole.USER and _is_tool_result(llm_message):
+        role = MessageRole.TOOL
+    message = Message(
+        tenant_id=conversation.tenant_id,
+        conversation_id=conversation.id,
+        direction=MessageDirection.INTERNAL,
+        role=role,
+        content={},
+        llm_message=llm_message,
+        tokens_in=tokens_in,
+        tokens_out=tokens_out,
+        processed_at=datetime.now(UTC),
+    )
+    session.add(message)
+    return message
+
+
+def _is_tool_result(llm_message: dict[str, Any]) -> bool:
+    content = llm_message.get("content")
+    return isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+
+
+async def pending_inbound(session: AsyncSession, conversation: Conversation) -> list[Message]:
+    rows = await session.scalars(
+        select(Message)
+        .where(
+            Message.tenant_id == conversation.tenant_id,
+            Message.conversation_id == conversation.id,
+            Message.direction == MessageDirection.INBOUND,
+            Message.processed_at.is_(None),
+        )
+        .order_by(Message.seq)
+    )
+    return list(rows)
+
+
+async def llm_history(session: AsyncSession, conversation: Conversation, limit: int = 40) -> list[dict[str, Any]]:
+    """The most recent LLM transcript, starting on a clean turn boundary.
+
+    Entries are replayed exactly as stored (thinking blocks included). Trimming happens
+    only at the front, at a user turn that is not a tool result, so tool_use/tool_result
+    pairs are never split.
+    """
+    rows = list(
+        await session.scalars(
+            select(Message)
+            .where(
+                Message.tenant_id == conversation.tenant_id,
+                Message.conversation_id == conversation.id,
+                Message.direction == MessageDirection.INTERNAL,
+                Message.llm_message.is_not(None),
+            )
+            .order_by(Message.seq.desc())
+            .limit(limit)
+        )
+    )
+    rows.reverse()
+    messages = [r.llm_message for r in rows if r.llm_message]
+    while messages and (messages[0]["role"] != "user" or _is_tool_result(messages[0])):
+        messages.pop(0)
+    return messages

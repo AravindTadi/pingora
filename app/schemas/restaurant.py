@@ -1,0 +1,253 @@
+"""API schemas for restaurants, hours, menus and items."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, time
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+class ORMModel(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+
+# --- Tenants & restaurants -----------------------------------------------------------------
+
+
+class TenantCreate(BaseModel):
+    name: str = Field(..., max_length=200)
+    plan: str = "mvp"
+
+
+class TenantOut(ORMModel):
+    id: uuid.UUID
+    name: str
+    plan: str
+    status: str
+    created_at: datetime
+
+
+class RestaurantBase(BaseModel):
+    name: str = Field(..., max_length=200)
+    description: str | None = None
+    phone: str | None = None
+    email: str | None = None
+    address_line1: str | None = None
+    address_line2: str | None = None
+    city: str | None = None
+    state: str | None = Field(None, max_length=50)
+    postal_code: str | None = None
+    country: str = Field("US", min_length=2, max_length=2)
+    timezone: str = "America/Chicago"
+    currency: str = Field("USD", min_length=3, max_length=3)
+    tax_rate_bps: int = Field(0, ge=0, le=10000, description="Sales tax in basis points: 825 = 8.25%")
+    prep_time_minutes: int = Field(20, gt=0, le=240)
+    is_accepting_orders: bool = True
+    settings: dict[str, Any] = Field(default_factory=dict)
+    ai_persona: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("timezone")
+    @classmethod
+    def _valid_tz(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except ZoneInfoNotFoundError as exc:
+            raise ValueError(f"Unknown timezone {value!r}") from exc
+        return value
+
+
+class RestaurantCreate(RestaurantBase):
+    tenant_id: uuid.UUID
+    slug: str = Field(..., pattern=r"^[a-z0-9-]{2,100}$")
+
+
+class RestaurantUpdate(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    phone: str | None = None
+    email: str | None = None
+    address_line1: str | None = None
+    address_line2: str | None = None
+    city: str | None = None
+    state: str | None = None
+    postal_code: str | None = None
+    timezone: str | None = None
+    tax_rate_bps: int | None = Field(None, ge=0, le=10000)
+    prep_time_minutes: int | None = Field(None, gt=0, le=240)
+    is_accepting_orders: bool | None = None
+    settings: dict[str, Any] | None = None
+    ai_persona: dict[str, Any] | None = None
+
+    @field_validator("timezone")
+    @classmethod
+    def _valid_tz(cls, value: str | None) -> str | None:
+        if value is not None:
+            ZoneInfo(value)
+        return value
+
+
+class HoursEntry(BaseModel):
+    day_of_week: int = Field(..., ge=0, le=6, description="0 = Monday ... 6 = Sunday")
+    opens_at: time
+    closes_at: time
+
+
+class RestaurantOut(ORMModel, RestaurantBase):
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    slug: str
+    paused_until: datetime | None
+    hours: list[HoursEntry] = []
+
+
+class PauseRequest(BaseModel):
+    minutes: int = Field(..., ge=0, le=24 * 60, description="0 resumes ordering immediately")
+
+
+class ChannelAccountCreate(BaseModel):
+    external_id: str = Field(..., description="WhatsApp phone_number_id")
+    display_phone: str | None = None
+    channel: str = "whatsapp"
+
+
+class ChannelAccountOut(ORMModel):
+    id: uuid.UUID
+    channel: str
+    external_id: str
+    display_phone: str | None
+    status: str
+
+
+# --- Menu -------------------------------------------------------------------------------------
+
+
+class MenuCreate(BaseModel):
+    name: str
+    description: str | None = None
+    is_active: bool = True
+    sort_order: int = 0
+
+
+class MenuUpdate(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    is_active: bool | None = None
+    sort_order: int | None = None
+
+
+class CategoryCreate(BaseModel):
+    name: str
+    description: str | None = None
+    sort_order: int = 0
+
+
+class CategoryUpdate(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    sort_order: int | None = None
+
+
+class OptionIn(BaseModel):
+    name: str = Field(..., max_length=100)
+    price_delta_minor: int = 0
+    is_default: bool = False
+    is_available: bool = True
+    sort_order: int = 0
+
+
+class OptionGroupIn(BaseModel):
+    name: str = Field(..., max_length=100)
+    min_select: int = Field(0, ge=0)
+    max_select: int = Field(1, ge=1)
+    sort_order: int = 0
+    options: list[OptionIn] = Field(default_factory=list)
+
+
+class ItemCreate(BaseModel):
+    category_id: uuid.UUID
+    code: str = Field(..., pattern=r"^[A-Za-z0-9-]{1,16}$")
+    name: str = Field(..., max_length=200)
+    description: str | None = None
+    price_minor: int = Field(..., ge=0, description="Price in cents")
+    tags: list[str] = Field(default_factory=list)
+    allergens: list[str] = Field(default_factory=list)
+    calories: int | None = Field(None, ge=0)
+    image_url: str | None = None
+    is_available: bool = True
+    sort_order: int = 0
+    option_groups: list[OptionGroupIn] = Field(default_factory=list)
+
+
+class ItemUpdate(BaseModel):
+    category_id: uuid.UUID | None = None
+    name: str | None = None
+    description: str | None = None
+    price_minor: int | None = Field(None, ge=0)
+    tags: list[str] | None = None
+    allergens: list[str] | None = None
+    calories: int | None = None
+    image_url: str | None = None
+    is_available: bool | None = None
+    sort_order: int | None = None
+    option_groups: list[OptionGroupIn] | None = Field(None, description="Replaces all option groups when given")
+
+
+class AvailabilityUpdate(BaseModel):
+    is_available: bool
+
+
+class OptionOut(ORMModel):
+    id: uuid.UUID
+    name: str
+    price_delta_minor: int
+    is_default: bool
+    is_available: bool
+    sort_order: int
+
+
+class OptionGroupOut(ORMModel):
+    id: uuid.UUID
+    name: str
+    min_select: int
+    max_select: int
+    sort_order: int
+    options: list[OptionOut]
+
+
+class ItemOut(ORMModel):
+    id: uuid.UUID
+    category_id: uuid.UUID
+    code: str
+    name: str
+    description: str | None
+    price_minor: int
+    currency: str
+    tags: list[str]
+    allergens: list[str]
+    calories: int | None
+    image_url: str | None
+    is_available: bool
+    is_archived: bool
+    sort_order: int
+    option_groups: list[OptionGroupOut]
+
+
+class CategoryOut(ORMModel):
+    id: uuid.UUID
+    menu_id: uuid.UUID
+    name: str
+    description: str | None
+    sort_order: int
+    items: list[ItemOut] = []
+
+
+class MenuOut(ORMModel):
+    id: uuid.UUID
+    name: str
+    description: str | None
+    is_active: bool
+    sort_order: int
+    categories: list[CategoryOut] = []

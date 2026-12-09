@@ -1,0 +1,56 @@
+# Local development: PostgreSQL + the API (with in-process workers).
+#   docker compose up --build
+# The "migrate" service applies migrations and seeds the sample restaurant first.
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: restaurant
+      POSTGRES_USER: restaurant_owner
+      POSTGRES_PASSWORD: owner_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/postgres-init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U restaurant_owner -d restaurant"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    build: .
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql+asyncpg://restaurant_app:app_password@db:5432/restaurant
+      DATABASE_ADMIN_URL: postgresql+asyncpg://restaurant_owner:owner_password@db:5432/restaurant
+    command: ["sh", "-c", "alembic upgrade head && python -m scripts.seed"]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  app:
+    build: .
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql+asyncpg://restaurant_app:app_password@db:5432/restaurant
+      DATABASE_ADMIN_URL: postgresql+asyncpg://restaurant_owner:owner_password@db:5432/restaurant
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./app:/app/app  # live code reload
+      # Mount AWS credentials read-only for Bedrock (or set AWS_* in .env instead).
+      - ${HOME}/.aws:/home/appuser/.aws:ro
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+volumes:
+  pgdata:
