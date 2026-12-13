@@ -14,9 +14,8 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.channels.types import OutboundMessage
+from app.channels.types import ChannelSender, OutboundMessage
 from app.db.session import set_tenant
-from app.integrations.whatsapp.client import WhatsAppClient
 from app.logging_config import get_logger
 from app.models import (
     ChannelAccount,
@@ -42,8 +41,8 @@ CUSTOMER_NOTIFY = {OrderStatus.CONFIRMED, OrderStatus.READY, OrderStatus.REJECTE
 
 
 class NotificationService:
-    def __init__(self, whatsapp: WhatsAppClient) -> None:
-        self._wa = whatsapp
+    def __init__(self, sender: ChannelSender) -> None:
+        self._wa = sender
 
     async def handle(self, session: AsyncSession, event: OutboxEvent) -> None:
         status = event.event_type.removeprefix("order.")

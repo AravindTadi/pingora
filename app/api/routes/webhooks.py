@@ -1,13 +1,15 @@
-"""WhatsApp webhook: verification handshake and inbound messages.
+"""WhatsApp webhooks: verification handshakes and inbound messages.
 
-The POST handler verifies the signature, dedupes by WhatsApp message id, persists the
-inbound message, enqueues it and returns 200 quickly. The AI runs in the background.
+Both Meta Cloud and Twilio POST here. Each handler verifies its own signature scheme,
+dedupes by provider message id, persists the inbound message, enqueues it and returns
+200 quickly. The AI runs in the background.
 """
 
 from __future__ import annotations
 
 import json
 from typing import Annotated
+from urllib.parse import parse_qsl
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from sqlalchemy import select, update
@@ -16,6 +18,8 @@ from sqlalchemy.exc import IntegrityError
 from app.api.deps import SettingsDep
 from app.channels.types import InboundJob, InboundMessage
 from app.db.session import get_sessionmaker, set_tenant
+from app.integrations.twilio.webhook import parse_form as parse_twilio_form
+from app.integrations.twilio.webhook import verify_signature as verify_twilio_signature
 from app.integrations.whatsapp.webhook import StatusUpdate, parse_webhook, verify_signature
 from app.logging_config import get_logger
 from app.models import ChannelAccount, ChannelType, Message
@@ -60,6 +64,33 @@ async def receive_whatsapp(request: Request, settings: SettingsDep) -> dict[str,
     for status_update in parsed.statuses:
         await _record_status(status_update)
     # Always 200 once the signature is valid: Meta retries anything else.
+    return {"ok": True}
+
+
+@router.post("/twilio")
+async def receive_twilio(request: Request, settings: SettingsDep) -> dict[str, bool]:
+    # Twilio posts application/x-www-form-urlencoded; parse without python-multipart.
+    body = await request.body()
+    form: dict[str, str] = dict(parse_qsl(body.decode("utf-8"), keep_blank_values=True))
+    if settings.twilio_verify_signature:
+        url = settings.twilio_webhook_url or str(request.url)
+        ok = verify_twilio_signature(
+            settings.twilio_auth_token.get_secret_value(),
+            url,
+            form,
+            request.headers.get("X-Twilio-Signature"),
+        )
+        if not ok:
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid Twilio signature")
+
+    parsed = parse_twilio_form(form)
+    queue = request.app.state.inbound_queue
+    for message in parsed.messages:
+        job = await _ingest(message)
+        if job is not None:
+            await queue.enqueue(job)
+    for status_update in parsed.statuses:
+        await _record_status(status_update)
     return {"ok": True}
 
 

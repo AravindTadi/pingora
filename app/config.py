@@ -44,7 +44,12 @@ class Settings(BaseSettings):
     ai_max_tool_iterations: int = 6
     ai_history_messages: int = 40
 
-    # --- WhatsApp Business Cloud API -----------------------------------------
+    # --- WhatsApp provider selection -----------------------------------------
+    # "meta" uses the Business Cloud API directly; "twilio" uses Twilio Programmable
+    # Messaging (useful for Sandbox dev and as a production BSP alternative).
+    whatsapp_provider: Literal["meta", "twilio"] = "meta"
+
+    # --- WhatsApp Business Cloud API (Meta) ----------------------------------
     whatsapp_api_base_url: str = "https://graph.facebook.com"
     whatsapp_api_version: str = "v27.0"
     whatsapp_access_token: SecretStr = SecretStr("")
@@ -52,6 +57,21 @@ class Settings(BaseSettings):
     whatsapp_verify_token: SecretStr = SecretStr("")
     whatsapp_verify_signature: bool = True
     whatsapp_send_enabled: bool = True  # set false to log outbound messages instead of sending
+
+    # --- Twilio Programmable Messaging ---------------------------------------
+    twilio_api_base_url: str = "https://api.twilio.com"
+    twilio_account_sid: str = ""
+    twilio_auth_token: SecretStr = SecretStr("")
+    twilio_verify_signature: bool = True
+    # Public URL Twilio hits (used in signature verification). Leave empty to use the
+    # request's own URL as seen by FastAPI — fine if no proxy rewrites host/path.
+    twilio_webhook_url: str = ""
+    # When set, outbound sends use Twilio's Content API (required for the "Try it out"
+    # numbers and for business-initiated messages). The template MUST have a single
+    # body variable {{1}} — we pass the reply text as variable "1". Leave empty to use
+    # freeform Body= (works for the classic Sandbox and approved production numbers
+    # within the 24-hour WhatsApp window).
+    twilio_content_sid: str = ""
 
     # --- Background work -----------------------------------------------------
     worker_concurrency: int = 4

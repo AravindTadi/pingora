@@ -14,6 +14,7 @@ from app.api.routes import health, menu, orders, restaurants, webhooks
 from app.channels.types import ChannelSender
 from app.config import Settings, get_settings
 from app.db.session import dispose_engine, init_engine
+from app.integrations.twilio.client import TwilioWhatsAppClient
 from app.integrations.whatsapp.client import WhatsAppClient
 from app.logging_config import configure_logging, get_logger
 from app.services.errors import DomainError
@@ -36,12 +37,16 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         sessionmaker = init_engine(settings)
-        whatsapp = WhatsAppClient(settings)
-        channel_sender: ChannelSender = sender or whatsapp
+        if sender is not None:
+            channel_sender: ChannelSender = sender
+        elif settings.whatsapp_provider == "twilio":
+            channel_sender = TwilioWhatsAppClient(settings)
+        else:
+            channel_sender = WhatsAppClient(settings)
         orchestrator = Orchestrator(llm or build_llm_client(settings), settings)
         processor = InboundProcessor(sessionmaker, orchestrator, channel_sender)
         queue = LocalQueue(processor.handle, settings.worker_concurrency, on_dead_letter=processor.on_dead_letter)
-        relay = OutboxRelay(sessionmaker, NotificationService(whatsapp), settings.outbox_poll_interval_seconds)
+        relay = OutboxRelay(sessionmaker, NotificationService(channel_sender), settings.outbox_poll_interval_seconds)
 
         app.state.settings = settings
         app.state.sessionmaker = sessionmaker
@@ -52,13 +57,20 @@ def create_app(
         if settings.run_background_workers:
             queue.start()
             relay.start()
-        log.info("app.started", environment=settings.environment, model=settings.bedrock_model_id)
+        log.info(
+            "app.started",
+            environment=settings.environment,
+            model=settings.bedrock_model_id,
+            whatsapp_provider=settings.whatsapp_provider,
+        )
         try:
             yield
         finally:
             await queue.stop()
             await relay.stop()
-            await whatsapp.aclose()
+            close = getattr(channel_sender, "aclose", None)
+            if close is not None:
+                await close()
             await dispose_engine()
 
     app = FastAPI(

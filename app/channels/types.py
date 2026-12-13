@@ -45,6 +45,10 @@ class SendResult:
 class ChannelSender(Protocol):
     async def send(self, *, account_external_id: str, recipient_id: str, message: OutboundMessage) -> SendResult: ...
 
+    async def send_template(
+        self, *, account_external_id: str, recipient_id: str, template_name: str, language: str, params: list[str]
+    ) -> SendResult: ...
+
     async def mark_read(self, *, account_external_id: str, channel_message_id: str) -> None: ...
 
 
