@@ -18,6 +18,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    inspect,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -96,6 +97,13 @@ class Order(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
         back_populates="order", cascade="all, delete-orphan", order_by="OrderStatusHistory.created_at"
     )
     customer: Mapped[Customer] = relationship()
+
+    @property
+    def customer_phone(self) -> str | None:
+        # Never lazy-load here: this is read while serializing, outside the async greenlet.
+        if "customer" in inspect(self).unloaded:
+            return None
+        return self.customer.phone_e164
 
 
 class OrderItem(UUIDPrimaryKeyMixin, TenantMixin, Base):

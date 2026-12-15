@@ -198,9 +198,40 @@ All admin/staff routes need `X-Admin-Api-Key`. Interactive docs at `/docs`.
 | GET | `/v1/restaurants/{rid}/conversations?needs_human=true` | Handoff queue |
 | GET / POST | `/v1/restaurants/{rid}/conversations/{cid}/messages` | Transcript / reply as staff (pauses AI) |
 | POST | `/v1/restaurants/{rid}/conversations/{cid}/resume-ai` | Hand back to the AI |
+| GET / POST | `/v1/restaurants/{rid}/print-stations` | Receipt printers (one per tablet) |
+| PATCH / DELETE | `/v1/restaurants/{rid}/print-stations/{sid}` | Rename, enable, auto-print, paper width / remove |
+| POST | `/v1/restaurants/{rid}/print-stations/{sid}/claim` | Tablet takes its next receipts to print |
+| POST | `/v1/restaurants/{rid}/print-jobs/{jid}/result` | Tablet reports printed or failed |
+| GET | `/v1/restaurants/{rid}/print-jobs?order_id=` | Print history |
+| POST | `/v1/restaurants/{rid}/orders/{oid}/print` | Print the receipt again |
+| GET | `/v1/restaurants/{rid}/orders/{oid}/receipt` | Receipt content for an order |
 
 Order states: `placed → confirmed → (preparing) → ready → completed`, plus `rejected` and
 `cancelled`. Customers can cancel (through the AI) only before preparing starts.
+
+## Receipt printing
+
+Each tablet with a Bluetooth receipt printer is a **print station**. The server owns the print
+queue, so a receipt is not lost when a tablet is asleep or the printer is off.
+
+- When an order is placed, one `new_order` job is created for every station that is enabled and
+  has `auto_print` on. It is written in the same transaction as the order, and a unique key per
+  order and station means a retried placement never creates a second one.
+- The tablet polls `POST /print-stations/{sid}/claim` (`{"limit": 5}`, 1 to 10). It gets the
+  oldest pending jobs, each with the full `receipt` (restaurant, order number, local times,
+  customer name and phone, items with options and notes, totals, paid or pay at pickup). The
+  dashboard turns the receipt into ESC/POS bytes and hands them to the Android app.
+- After printing, the tablet calls `POST /print-jobs/{jid}/result` with
+  `{"station_id": "...", "ok": true}` or `{"station_id": "...", "ok": false, "error": "..."}`.
+  A failure puts the job back in the queue; after 5 failures it is marked `failed`.
+- `POST /orders/{oid}/print` queues a `reprint` on one station (`{"station_id": "..."}`) or on
+  every enabled station. With no enabled station it answers 409 `NO_PRINT_STATION`.
+
+Delivery is **at least once**: a claim that gets no result within 120 seconds expires and the
+job is handed out again. A receipt can therefore print twice (for example if the tablet loses
+its connection right after printing), but it does not go missing. Reprints carry
+`is_reprint: true` so the receipt can say so. Job states: `pending → claimed → printed`, or
+`failed`.
 
 ## AI tools
 

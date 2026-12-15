@@ -21,6 +21,7 @@ from app.models.order import (
     PaymentMethod,
     PaymentStatus,
 )
+from app.models.printing import PrintJob, PrintJobReason, PrintJobStatus, PrintStation
 from app.models.restaurant import (
     ChannelAccount,
     ChannelType,
@@ -61,6 +62,10 @@ __all__ = [
     "OutboxEvent",
     "PaymentMethod",
     "PaymentStatus",
+    "PrintJob",
+    "PrintJobReason",
+    "PrintJobStatus",
+    "PrintStation",
     "Restaurant",
     "Tenant",
     "TenantStatus",

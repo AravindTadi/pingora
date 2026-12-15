@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 
 from app.ai.llm import LLMClient, build_llm_client
 from app.ai.orchestrator import Orchestrator
-from app.api.routes import health, menu, orders, restaurants, webhooks
+from app.api.routes import health, menu, orders, printing, restaurants, webhooks
 from app.channels.types import ChannelSender
 from app.config import Settings, get_settings
 from app.db.session import dispose_engine, init_engine
@@ -89,6 +89,7 @@ def create_app(
     app.include_router(restaurants.router)
     app.include_router(menu.router)
     app.include_router(orders.router)
+    app.include_router(printing.router)
     return app
 
 
