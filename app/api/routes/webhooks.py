@@ -15,8 +15,10 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
+from app.ai.safety import mask_pii
 from app.api.deps import SettingsDep
 from app.channels.types import InboundJob, InboundMessage
+from app.config import get_settings
 from app.db.session import get_sessionmaker, set_tenant
 from app.integrations.twilio.webhook import parse_form as parse_twilio_form
 from app.integrations.twilio.webhook import verify_signature as verify_twilio_signature
@@ -123,13 +125,15 @@ async def _ingest(message: InboundMessage) -> InboundJob | None:
             channel=message.channel,
             channel_account_id=account.id,
         )
+        settings = get_settings()
         row = conversations.record_inbound(
             session,
             conversation,
-            text=message.text,
+            # Stored masked: nothing downstream needs a phone number or email from free text.
+            text=mask_pii(message.text)[0] if settings.pii_masking_enabled else message.text,
             kind=message.kind,
             channel_message_id=message.channel_message_id,
-            raw=message.raw,
+            raw=message.raw if settings.store_raw_webhook_payloads else None,
         )
         try:
             await session.commit()

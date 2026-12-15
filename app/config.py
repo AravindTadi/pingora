@@ -44,6 +44,20 @@ class Settings(BaseSettings):
     ai_max_tool_iterations: int = 6
     ai_history_messages: int = 40
 
+    # --- Safety --------------------------------------------------------------
+    # Mask emails, phone numbers and card numbers in customer text before it reaches the
+    # model, the stored transcript and the logs.
+    pii_masking_enabled: bool = True
+    # Keep the provider's raw webhook payload on each inbound message (holds the sender's
+    # phone number and profile name). Off by default; turn on only to debug an adapter.
+    store_raw_webhook_payloads: bool = False
+    # Amazon Bedrock Guardrails id for sexual/hate content moderation (ApplyGuardrail API).
+    # Empty = no guardrail call. Version is a number or "DRAFT".
+    bedrock_guardrail_id: str = ""
+    bedrock_guardrail_version: str = "DRAFT"
+    # Extra whole-word terms that block a message, as a JSON list: ["term one","term two"].
+    moderation_blocked_terms: list[str] = []
+
     # --- WhatsApp provider selection -----------------------------------------
     # "meta" uses the Business Cloud API directly; "twilio" uses Twilio Programmable
     # Messaging (useful for Sandbox dev and as a production BSP alternative).
@@ -81,6 +95,8 @@ class Settings(BaseSettings):
     # --- Ordering policy -----------------------------------------------------
     cart_ttl_hours: int = 3
     conversation_idle_hours: int = 24
+    # How long a shown order summary can still be confirmed before it must be shown again.
+    order_confirmation_ttl_minutes: int = 15
 
     @model_validator(mode="after")
     def _defaults(self) -> Settings:

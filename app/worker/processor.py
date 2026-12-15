@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.ai.orchestrator import FALLBACK_REPLY, Orchestrator, TurnInput
+from app.ai.orchestrator import FALLBACK_REPLY, Orchestrator, TurnInput, with_phone
 from app.channels.types import ChannelSender, InboundJob, OutboundMessage
 from app.db.session import set_tenant
 from app.logging_config import get_logger
@@ -115,12 +115,14 @@ class InboundProcessor:
                 )
                 customer = await session.scalar(select(Customer).where(Customer.id == conversation.customer_id))
                 if account and customer:
+                    restaurant = await catalog.get_restaurant(session, conversation.restaurant_id)
+                    reply = with_phone(FALLBACK_REPLY, restaurant)
                     await self._sender.send(
                         account_external_id=account.external_id,
                         recipient_id=customer.wa_id or customer.phone_e164.lstrip("+"),
-                        message=OutboundMessage(text=FALLBACK_REPLY),
+                        message=OutboundMessage(text=reply),
                     )
-                    conversations.record_outbound(session, conversation, text=FALLBACK_REPLY, role=MessageRole.SYSTEM)
+                    conversations.record_outbound(session, conversation, text=reply, role=MessageRole.SYSTEM)
                     await session.commit()
         except Exception:
             log.exception("worker.fallback_failed")

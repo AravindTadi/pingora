@@ -29,6 +29,7 @@ def test_tool_definitions_are_valid_json_schema() -> None:
         "add_to_cart",
         "update_cart_item",
         "remove_from_cart",
+        "clear_cart",
         "set_pickup_details",
         "review_order",
         "place_order",

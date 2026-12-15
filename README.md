@@ -31,7 +31,16 @@ Design rules the code follows:
   menu ids, never prices.
 - **Explicit confirmation before an order exists.** `review_order` shows an engine-generated
   itemized summary with Confirm / Edit buttons; `place_order` is rejected unless the customer
-  confirmed that exact cart (fingerprint match) in their latest message.
+  confirmed that exact cart (fingerprint match) in their latest message. A confirmation is a
+  Confirm tap or a plain yes ("yes but no fries" is not one), the summary expires after
+  `ORDER_CONFIRMATION_TTL_MINUTES`, and `clear_cart` voids it when the customer declines.
+- **Customer text is data.** It reaches the model inside `<customer_message>` tags with
+  emails, phone numbers and card numbers masked; the customer's phone number and profile
+  name are never put in the prompt. Abusive messages (Bedrock Guardrails via
+  `BEDROCK_GUARDRAIL_ID`, plus optional `MODERATION_BLOCKED_TERMS`) get a fixed reply and
+  never reach the model.
+- **No guessing.** Menu questions get one or two sentences; when the answer is not in the
+  menu or a tool result the assistant says so and gives the restaurant's phone number.
 - **Grounded replies.** Every dollar amount in the assistant's reply must match the menu,
   the cart or a tool result; otherwise the model is asked to rewrite once, then a safe
   fallback is sent.
@@ -67,6 +76,7 @@ app/
     tools.py              tool definitions + executor
     orchestrator.py       the bounded agent loop, guardrails and rendering
     guardrails.py         price grounding check
+    safety.py             PII masking, content moderation, customer-text wrapping
     fake_llm.py           scripted/echo models for tests and offline runs
   integrations/whatsapp/  Cloud API client, webhook parsing and signature verification
   channels/types.py       channel-neutral message types
@@ -200,6 +210,7 @@ Order states: `placed → confirmed → (preparing) → ready → completed`, pl
 | `get_item_details` | Description, allergens, option groups |
 | `get_cart` | Lines and engine-computed totals |
 | `add_to_cart` / `update_cart_item` / `remove_from_cart` | Build and modify the order before it is placed |
+| `clear_cart` | Empties the cart and voids the pending summary |
 | `set_pickup_details` | ASAP or a time today, and the name for the order |
 | `review_order` | Shows the itemized summary with Confirm / Edit buttons |
 | `place_order` | Creates the order (only after confirmation) |
