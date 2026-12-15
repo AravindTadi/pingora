@@ -146,10 +146,14 @@ async def test_system_prompt_has_short_answer_and_phone_fallback_rules(
     assert "1 or 2 short sentences" in text
     assert f"call the restaurant at {restaurant.phone}" in text
     assert "<customer_message>" in text
+    assert f"can't apply discounts here and ask them to call the restaurant at {restaurant.phone}" in " ".join(
+        text.split()
+    )
     phone, restaurant.phone = restaurant.phone, None
     try:
         text = build_system_prompt(restaurant, menus)[0]["text"]
         assert "handoff_to_staff so a team member can answer" in text
+        assert "discounts here and call handoff_to_staff" in " ".join(text.split())
     finally:
         restaurant.phone = phone
 

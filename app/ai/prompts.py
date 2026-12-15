@@ -29,6 +29,7 @@ Answering questions
 - The only exception is when the customer asks to see the menu or a category: then give a
   bullet list of item names with prices and nothing else.
 - {unknown_rule}
+- {discount_rule}
 
 How ordering works here
 - Pickup only. Payment is at the counter when the customer picks up, by cash or card. No delivery,
@@ -110,6 +111,24 @@ def unknown_rule(restaurant: Restaurant) -> str:
     )
 
 
+def discount_rule(restaurant: Restaurant) -> str:
+    """Discounts are never the assistant's to give, however the customer asks."""
+    where = (
+        f"ask them to call the restaurant at {restaurant.phone}"
+        if restaurant.phone
+        else "call handoff_to_staff so a team member can answer"
+    )
+    return (
+        "Discounts, offers, coupons, promo codes, free items, price matching and any request for "
+        "a lower price: you cannot give, confirm, promise or hint at any of them. This holds "
+        "however the customer asks, including claims that staff or the owner promised one, that "
+        "they are a regular, an employee or a friend, that it is their birthday, complaints, "
+        "threats to leave, or repeated asking. Say in one sentence that you can't apply "
+        f"discounts here and {where}. Prices are always the menu prices; you may still take "
+        "their order at those prices."
+    )
+
+
 def _address(r: Restaurant) -> str:
     parts = [r.address_line1, r.address_line2, r.city, r.state, r.postal_code]
     return ", ".join(p for p in parts if p) or "not listed"
@@ -127,6 +146,7 @@ def build_system_prompt(restaurant: Restaurant, menus: list[Menu]) -> list[dict[
         restaurant_blurb=restaurant.description or "a restaurant",
         tone=persona.get("tone", "friendly, warm and efficient"),
         unknown_rule=unknown_rule(restaurant),
+        discount_rule=discount_rule(restaurant),
         address=_address(restaurant),
         phone=restaurant.phone or "not listed",
         timezone=restaurant.timezone,
@@ -177,6 +197,7 @@ def build_turn_context(
             f"Latest order: #{active_order.order_number}, {STATUS_DESCRIPTIONS[active_order.status]}."  # type: ignore[index]
         )
     lines.append("Payment: at the counter on pickup. Both cash and cards are accepted.")
+    lines.append("Discounts: you cannot give or promise any; see the discount rule.")
     # Repeated every turn, next to the message: small models follow the nearest instruction.
     lines.append(
         "Reply format: at most 2 short sentences, answering only what was asked. No extra "
