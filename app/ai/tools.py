@@ -130,6 +130,7 @@ class TurnEffects:
     placed_order: Order | None = None
     cancelled_order: Order | None = None
     handoff_reason: str | None = None
+    cart_changed: bool = False  # items or pickup details changed during this turn
     tool_results: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -159,6 +160,10 @@ class ToolContext:
 
     def clock(self) -> datetime:
         return self.now or datetime.now(UTC)
+
+    def cart_changed(self) -> None:
+        self.effects.cart_changed = True
+        self.effects.review_quote = None  # a summary prepared earlier this turn is now stale
 
     def clear_pending_confirmation(self) -> None:
         self.conversation.state = {
@@ -255,6 +260,7 @@ async def _add_to_cart(ctx: ToolContext, args: AddToCartArgs) -> dict[str, Any]:
         options=args.options,
         special_instructions=args.special_instructions,
     )
+    ctx.cart_changed()
     return {"added_line_id": line["line_id"], "cart": (await ctx.quote()).to_tool_result(ctx.restaurant)}
 
 
@@ -269,17 +275,20 @@ async def _update_cart_item(ctx: ToolContext, args: UpdateCartItemArgs) -> dict[
         options=args.options,
         special_instructions=args.special_instructions,
     )
+    ctx.cart_changed()
     return {"updated": args.line_id, "cart": (await ctx.quote()).to_tool_result(ctx.restaurant)}
 
 
 async def _remove_from_cart(ctx: ToolContext, args: RemoveFromCartArgs) -> dict[str, Any]:
     cart_service.remove_line(await ctx.cart(), args.line_id)
+    ctx.cart_changed()
     return {"removed": args.line_id, "cart": (await ctx.quote()).to_tool_result(ctx.restaurant)}
 
 
 async def _clear_cart(ctx: ToolContext, _: NoArgs) -> dict[str, Any]:
     cart_service.clear(await ctx.cart())
     ctx.clear_pending_confirmation()
+    ctx.effects.review_quote = None
     return {"status": "cart_cleared", "note": "Nothing was ordered. The customer can start again any time."}
 
 
@@ -291,10 +300,15 @@ async def _set_pickup_details(ctx: ToolContext, args: SetPickupArgs) -> dict[str
         ctx.customer.name = name.strip()[:200]
     if not cart.customer_name and ctx.customer.name:
         cart.customer_name = ctx.customer.name
+    ctx.cart_changed()
     return {"cart": (await ctx.quote()).to_tool_result(ctx.restaurant)}
 
 
 async def _review_order(ctx: ToolContext, _: NoArgs) -> dict[str, Any]:
+    cart = await ctx.cart()
+    if not cart.customer_name and ctx.customer.name:
+        # The model is not shown the name on file, so the order picks it up here.
+        cart.customer_name = ctx.customer.name
     quote = await ctx.quote()
     missing = []
     if quote.is_empty:
@@ -320,23 +334,43 @@ async def _review_order(ctx: ToolContext, _: NoArgs) -> dict[str, Any]:
     }
 
 
+async def auto_review(ctx: ToolContext) -> bool:
+    """Show the summary without waiting for the model to ask for it.
+
+    Called at the end of a turn that changed the cart: if the order is now complete (items,
+    pickup time, name, restaurant open) the customer gets the itemized summary with Confirm
+    and Edit buttons. Returns False, changing nothing, when the order is not ready yet.
+    """
+    if ctx.effects.review_quote is not None or ctx.effects.placed_order is not None:
+        return False
+    if not ctx.effects.cart_changed or ctx.effects.handoff_reason:
+        return False
+    return "error" not in await _review_order(ctx, NoArgs())
+
+
 async def _place_order(ctx: ToolContext, _: NoArgs) -> dict[str, Any]:
     quote = await ctx.quote()
     state = ctx.conversation.state or {}
     pending = state.get(PENDING_KEY)
-    if not pending or pending != quote.fingerprint():
-        raise ConfirmationRequired(
-            "The customer has not been shown this exact order. Call review_order first.",
-        )
     shown_at = state.get(PENDING_AT_KEY)
-    if shown_at and ctx.clock() - datetime.fromisoformat(shown_at) > timedelta(minutes=ctx.confirmation_ttl_minutes):
+    if not pending or pending != quote.fingerprint():
+        problem = "The customer has not been shown this exact order."
+    elif shown_at and ctx.clock() - datetime.fromisoformat(shown_at) > timedelta(minutes=ctx.confirmation_ttl_minutes):
+        problem = "The summary was shown too long ago."
+    elif not ctx.customer_confirmed():
+        problem = "The customer's latest message is not a plain confirmation."
+    else:
+        problem = None
+    if problem:
+        # Do not rely on the model to recover: show the current summary ourselves, so every
+        # rejected attempt ends with the customer looking at the order and a Confirm button.
         ctx.clear_pending_confirmation()
+        review = await _review_order(ctx, NoArgs())
+        if "error" in review:
+            return review
         raise ConfirmationRequired(
-            "The summary was shown too long ago. Call review_order again so the customer confirms a fresh one.",
-        )
-    if not ctx.customer_confirmed():
-        raise ConfirmationRequired(
-            "The customer's latest message is not a confirmation. Ask them to tap Confirm.",
+            f"{problem} Nothing was ordered. The system is now showing the summary with Confirm and "
+            "Edit buttons; reply with one short line asking the customer to confirm.",
         )
     order = await orders.place_order_from_cart(
         ctx.session, ctx.restaurant, ctx.conversation, await ctx.cart(), actor=Actor.AI, now=ctx.now
@@ -365,7 +399,11 @@ async def _get_order_status(ctx: ToolContext, args: OrderRefArgs) -> dict[str, A
 async def _cancel_order(ctx: ToolContext, args: CancelOrderArgs) -> dict[str, Any]:
     order = await orders.find_customer_order(ctx.session, ctx.conversation, args.order_number)
     if order is None:
-        return {"error": "ORDER_NOT_FOUND"}
+        return {
+            "error": "ORDER_NOT_FOUND",
+            "message": "No order has been placed. If the customer wants to drop the items in their "
+            "cart, call clear_cart instead.",
+        }
     if OrderStatus(order.status) not in CUSTOMER_CANCELLABLE:
         return {
             "error": "CANNOT_CANCEL",

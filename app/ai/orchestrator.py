@@ -9,6 +9,7 @@ so later turns replay exactly what the model saw.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -24,6 +25,7 @@ from app.ai.tools import (
     EDIT_BUTTON_ID,
     ToolContext,
     TurnEffects,
+    auto_review,
     execute_tool,
     tool_definitions,
 )
@@ -44,6 +46,9 @@ PRICE_FALLBACK_REPLY = (
 )
 REFUSAL_REPLY = "Sorry, I can't help with that here. I can help you with our menu and your order."
 MODERATION_REPLY = "Sorry, I can't respond to that. I'm happy to help with our menu or your order."
+
+
+_MARKERS = re.compile(r"\s*\[(?:button|list):[^\]]*\]")
 
 
 def with_phone(text: str, restaurant: Restaurant) -> str:
@@ -141,6 +146,10 @@ class Orchestrator:
             return result
 
         reply = final.text
+        # The engine, not the model, decides when the customer sees the order: any turn that
+        # leaves a changed cart complete ends with the summary and the Confirm button.
+        if await auto_review(ctx):
+            result.notes.append("auto_review")
         quote_after = await ctx.quote() if ctx._cart is not None or cart is not None else None
         allowed = guardrails.allowed_amounts(menus, quote_after, ctx.effects.tool_results, context_text)
         bad = guardrails.ungrounded_amounts(reply, allowed)
@@ -229,7 +238,8 @@ class Orchestrator:
 
     @staticmethod
     def _render(restaurant: Restaurant, reply: str, effects: TurnEffects) -> OutboundMessage:
-        reply = reply.strip()
+        # Button markers are how taps arrive from the channel; the model must never emit them.
+        reply = _MARKERS.sub("", reply).strip()
         if effects.placed_order is not None:
             order = effects.placed_order
             if f"#{order.order_number}" not in reply:

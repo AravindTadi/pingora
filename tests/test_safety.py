@@ -229,7 +229,42 @@ async def test_expired_summary_must_be_reviewed_again(
     later = OPEN_NOW + timedelta(minutes=get_settings().order_confirmation_ttl_minutes + 1)
     result = await orch.run_turn(session, _turn(restaurant, conversation, customer, "yes", now=later))
     assert result.effects.placed_order is None
-    assert "pending_confirmation" not in conversation.state
+    # The rejected attempt shows a fresh summary with buttons instead of leaving it to the model.
+    assert result.effects.review_quote is not None
+    assert [b.id for b in result.outbound.buttons] == ["confirm_order", "edit_order"]  # type: ignore[union-attr]
+
+
+async def test_model_button_text_is_stripped(
+    session: AsyncSession, restaurant: Restaurant, conversation: Conversation, customer: Customer
+) -> None:
+    llm = ScriptedLLM([text_response("Does this look right? [button:confirm_order]")])
+    result = await Orchestrator(llm, get_settings()).run_turn(session, _turn(restaurant, conversation, customer, "hi"))
+    assert result.outbound is not None and result.outbound.text == "Does this look right?"
+
+
+async def test_summary_is_shown_even_if_the_model_skips_review(
+    session: AsyncSession, restaurant: Restaurant, conversation: Conversation, customer: Customer
+) -> None:
+    llm = ScriptedLLM()
+    orch = Orchestrator(llm, get_settings())
+    # Incomplete order (no pickup time yet): no summary.
+    llm.queue(tool_call("add_to_cart", {"item": "D01"}), text_response("Added. When would you like to pick up?"))
+    result = await orch.run_turn(session, _turn(restaurant, conversation, customer, "fries please"))
+    assert result.effects.review_quote is None and not result.outbound.buttons  # type: ignore[union-attr]
+    # The model completes the order but never calls review_order: the engine shows the summary.
+    llm.queue(tool_call("set_pickup_details", {"pickup_time": "asap"}), text_response("Does this look right?"))
+    result = await orch.run_turn(session, _turn(restaurant, conversation, customer, "asap"))
+    assert "auto_review" in result.notes
+    assert [b.id for b in result.outbound.buttons] == ["confirm_order", "edit_order"]  # type: ignore[union-attr]
+    assert "Total:" in result.outbound.text  # type: ignore[union-attr]
+    # A turn that does not touch the cart does not repeat the summary.
+    llm.queue(text_response("Payment is at the counter with cash or card."))
+    result = await orch.run_turn(session, _turn(restaurant, conversation, customer, "can I pay by card?"))
+    assert result.effects.review_quote is None and not result.outbound.buttons  # type: ignore[union-attr]
+    # The automatically shown summary can be confirmed like any other.
+    llm.queue(tool_call("place_order"), text_response("All set!"))
+    result = await orch.run_turn(session, _turn(restaurant, conversation, customer, "yes"))
+    assert result.effects.placed_order is not None
 
 
 async def test_declining_clears_the_cart(

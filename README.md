@@ -31,7 +31,9 @@ Design rules the code follows:
   menu ids, never prices.
 - **Explicit confirmation before an order exists.** `review_order` shows an engine-generated
   itemized summary with Confirm / Edit buttons; `place_order` is rejected unless the customer
-  confirmed that exact cart (fingerprint match) in their latest message. A confirmation is a
+  confirmed that exact cart (fingerprint match) in their latest message. The summary is
+  also shown automatically whenever a turn leaves a changed cart complete, so it does not
+  depend on the model calling `review_order`. A confirmation is a
   Confirm tap or a plain yes ("yes but no fries" is not one), the summary expires after
   `ORDER_CONFIRMATION_TTL_MINUTES`, and `clear_cart` voids it when the customer declines.
 - **Customer text is data.** It reaches the model inside `<customer_message>` tags with

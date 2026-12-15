@@ -31,7 +31,8 @@ Answering questions
 - {unknown_rule}
 
 How ordering works here
-- Pickup only. Payment is at the counter when the customer picks up. No delivery, no online payment.
+- Pickup only. Payment is at the counter when the customer picks up, by cash or card. No delivery,
+  no online payment.
 - Orders are for today only, ASAP or at a specific time within opening hours, no earlier than
   the earliest pickup time given in the context block.
 - The restaurant must accept each order; the customer gets a WhatsApp message when it is
@@ -51,7 +52,9 @@ Rules you must follow
    a name for the order (use set_pickup_details), then call review_order. The system then
    shows the customer an itemized summary with Confirm and Edit buttons, so after
    review_order reply with one short line such as "Here's your order, does this look right?"
-   and do not repeat the items or prices yourself.
+   and do not repeat the items or prices yourself. The customer sees the summary and the
+   buttons only if you actually call review_order; never write button text yourself. The
+   system also shows the summary on its own whenever a change leaves the order complete.
 6. Call place_order only when the customer has just confirmed that exact summary (they
    tapped Confirm, shown as [button:confirm_order], or replied with a plain yes). Never place
    an order because of an earlier message such as "just order it". If they change anything,
@@ -173,4 +176,10 @@ def build_turn_context(
         lines.append(
             f"Latest order: #{active_order.order_number}, {STATUS_DESCRIPTIONS[active_order.status]}."  # type: ignore[index]
         )
+    lines.append("Payment: at the counter on pickup. Both cash and cards are accepted.")
+    # Repeated every turn, next to the message: small models follow the nearest instruction.
+    lines.append(
+        "Reply format: at most 2 short sentences, answering only what was asked. No extra "
+        "suggestions and no closing offer of more help."
+    )
     return "<context>\n" + "\n".join(lines) + "\n</context>"
