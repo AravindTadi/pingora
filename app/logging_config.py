@@ -9,6 +9,16 @@ import structlog
 
 from app.config import Settings
 
+# Not personal data, and needed verbatim to debug (the WhatsApp business number's Meta id).
+_UNMASKED_LOG_KEYS = frozenset({"timestamp", "phone_number_id"})
+
+
+def _mask_pii(_: object, __: str, event_dict: structlog.types.EventDict) -> structlog.types.EventDict:
+    """Mask emails, phone numbers and card numbers in every logged value."""
+    from app.ai.safety import mask_value  # imported late: safety itself logs
+
+    return {k: v if k in _UNMASKED_LOG_KEYS else mask_value(v) for k, v in event_dict.items()}
+
 
 def configure_logging(settings: Settings) -> None:
     level = getattr(logging, settings.log_level.upper(), logging.INFO)
@@ -20,6 +30,8 @@ def configure_logging(settings: Settings) -> None:
         structlog.processors.TimeStamper(fmt="iso", utc=True),
         structlog.processors.StackInfoRenderer(),
     ]
+    if settings.pii_masking_enabled:
+        shared_processors.append(_mask_pii)
     renderer: structlog.types.Processor = (
         structlog.processors.JSONRenderer()
         if settings.log_json

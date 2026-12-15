@@ -11,7 +11,7 @@ import json
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from pydantic import BaseModel, Field, ValidationError
@@ -30,11 +30,34 @@ log = get_logger(__name__)
 
 CONFIRM_BUTTON_ID = "confirm_order"
 EDIT_BUTTON_ID = "edit_order"
+PENDING_KEY = "pending_confirmation"
+PENDING_AT_KEY = "pending_confirmation_at"
+
+# A typed confirmation must be nothing but a yes: "yes please" confirms, "yes but no fries"
+# does not, so a change request can never ride along with a confirmation.
 _AFFIRMATIVE = re.compile(
-    r"^\s*(yes|yeah|yep|yup|y|sure|ok|okay|confirm(ed)?|correct|looks good|sounds good|perfect|"
-    r"place (it|the order)|go ahead|do it|that'?s (right|it|correct)|great)\b",
+    r"\b(yes|yeah|yep|yup|y|sure|ok|okay|confirm(ed)?|correct|looks good|sounds good|perfect|"
+    r"place (it|the order|my order)|go ahead|do it|that'?s (right|it|correct|all)|great)\b",
     re.IGNORECASE,
 )
+_FILLER = re.compile(r"\b(please|pls|thanks|thank you|thx|ty|to me|and|it|all|good)\b", re.IGNORECASE)
+
+
+def is_confirmation(text: str) -> bool:
+    """True when every line of the customer's turn is a Confirm tap or a plain yes."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    confirmed = False
+    for line in lines:
+        if line.startswith(f"[button:{CONFIRM_BUTTON_ID}]"):
+            confirmed = True
+            continue
+        rest, hits = _AFFIRMATIVE.subn(" ", line)
+        if re.search(r"\w", _FILLER.sub(" ", rest)):
+            return False  # something other than a yes: a question, a change, a no
+        confirmed = confirmed or hits > 0
+    return confirmed
 
 
 # --- Argument schemas ---------------------------------------------------------------------
@@ -107,6 +130,7 @@ class TurnEffects:
     placed_order: Order | None = None
     cancelled_order: Order | None = None
     handoff_reason: str | None = None
+    cart_changed: bool = False  # items or pickup details changed during this turn
     tool_results: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -118,6 +142,7 @@ class ToolContext:
     customer: Customer
     inbound_text: str
     cart_ttl_hours: int = 3
+    confirmation_ttl_minutes: int = 15
     now: datetime | None = None
     effects: TurnEffects = field(default_factory=TurnEffects)
     _cart: Cart | None = None
@@ -131,8 +156,19 @@ class ToolContext:
         return await cart_service.quote(self.session, self.restaurant, await self.cart())
 
     def customer_confirmed(self) -> bool:
-        text = self.inbound_text.strip()
-        return f"[button:{CONFIRM_BUTTON_ID}]" in text or bool(_AFFIRMATIVE.match(text))
+        return is_confirmation(self.inbound_text)
+
+    def clock(self) -> datetime:
+        return self.now or datetime.now(UTC)
+
+    def cart_changed(self) -> None:
+        self.effects.cart_changed = True
+        self.effects.review_quote = None  # a summary prepared earlier this turn is now stale
+
+    def clear_pending_confirmation(self) -> None:
+        self.conversation.state = {
+            k: v for k, v in (self.conversation.state or {}).items() if k not in (PENDING_KEY, PENDING_AT_KEY)
+        }
 
 
 Handler = Callable[[ToolContext, Any], Awaitable[dict[str, Any]]]
@@ -224,6 +260,7 @@ async def _add_to_cart(ctx: ToolContext, args: AddToCartArgs) -> dict[str, Any]:
         options=args.options,
         special_instructions=args.special_instructions,
     )
+    ctx.cart_changed()
     return {"added_line_id": line["line_id"], "cart": (await ctx.quote()).to_tool_result(ctx.restaurant)}
 
 
@@ -238,12 +275,21 @@ async def _update_cart_item(ctx: ToolContext, args: UpdateCartItemArgs) -> dict[
         options=args.options,
         special_instructions=args.special_instructions,
     )
+    ctx.cart_changed()
     return {"updated": args.line_id, "cart": (await ctx.quote()).to_tool_result(ctx.restaurant)}
 
 
 async def _remove_from_cart(ctx: ToolContext, args: RemoveFromCartArgs) -> dict[str, Any]:
     cart_service.remove_line(await ctx.cart(), args.line_id)
+    ctx.cart_changed()
     return {"removed": args.line_id, "cart": (await ctx.quote()).to_tool_result(ctx.restaurant)}
+
+
+async def _clear_cart(ctx: ToolContext, _: NoArgs) -> dict[str, Any]:
+    cart_service.clear(await ctx.cart())
+    ctx.clear_pending_confirmation()
+    ctx.effects.review_quote = None
+    return {"status": "cart_cleared", "note": "Nothing was ordered. The customer can start again any time."}
 
 
 async def _set_pickup_details(ctx: ToolContext, args: SetPickupArgs) -> dict[str, Any]:
@@ -254,10 +300,15 @@ async def _set_pickup_details(ctx: ToolContext, args: SetPickupArgs) -> dict[str
         ctx.customer.name = name.strip()[:200]
     if not cart.customer_name and ctx.customer.name:
         cart.customer_name = ctx.customer.name
+    ctx.cart_changed()
     return {"cart": (await ctx.quote()).to_tool_result(ctx.restaurant)}
 
 
 async def _review_order(ctx: ToolContext, _: NoArgs) -> dict[str, Any]:
+    cart = await ctx.cart()
+    if not cart.customer_name and ctx.customer.name:
+        # The model is not shown the name on file, so the order picks it up here.
+        cart.customer_name = ctx.customer.name
     quote = await ctx.quote()
     missing = []
     if quote.is_empty:
@@ -270,7 +321,11 @@ async def _review_order(ctx: ToolContext, _: NoArgs) -> dict[str, Any]:
         return {"error": "NOT_READY", "missing": missing, "issues": quote.issues}
     if not hours.can_take_orders(ctx.restaurant, ctx.now):
         return {"error": "RESTAURANT_CLOSED", "message": "We're not taking orders right now."}
-    ctx.conversation.state = {**ctx.conversation.state, "pending_confirmation": quote.fingerprint()}
+    ctx.conversation.state = {
+        **ctx.conversation.state,
+        PENDING_KEY: quote.fingerprint(),
+        PENDING_AT_KEY: ctx.clock().isoformat(),
+    }
     ctx.effects.review_quote = quote
     return {
         "status": "summary_will_be_shown_with_confirm_buttons",
@@ -279,21 +334,48 @@ async def _review_order(ctx: ToolContext, _: NoArgs) -> dict[str, Any]:
     }
 
 
+async def auto_review(ctx: ToolContext) -> bool:
+    """Show the summary without waiting for the model to ask for it.
+
+    Called at the end of a turn that changed the cart: if the order is now complete (items,
+    pickup time, name, restaurant open) the customer gets the itemized summary with Confirm
+    and Edit buttons. Returns False, changing nothing, when the order is not ready yet.
+    """
+    if ctx.effects.review_quote is not None or ctx.effects.placed_order is not None:
+        return False
+    if not ctx.effects.cart_changed or ctx.effects.handoff_reason:
+        return False
+    return "error" not in await _review_order(ctx, NoArgs())
+
+
 async def _place_order(ctx: ToolContext, _: NoArgs) -> dict[str, Any]:
     quote = await ctx.quote()
-    pending = (ctx.conversation.state or {}).get("pending_confirmation")
+    state = ctx.conversation.state or {}
+    pending = state.get(PENDING_KEY)
+    shown_at = state.get(PENDING_AT_KEY)
     if not pending or pending != quote.fingerprint():
+        problem = "The customer has not been shown this exact order."
+    elif shown_at and ctx.clock() - datetime.fromisoformat(shown_at) > timedelta(minutes=ctx.confirmation_ttl_minutes):
+        problem = "The summary was shown too long ago."
+    elif not ctx.customer_confirmed():
+        problem = "The customer's latest message is not a plain confirmation."
+    else:
+        problem = None
+    if problem:
+        # Do not rely on the model to recover: show the current summary ourselves, so every
+        # rejected attempt ends with the customer looking at the order and a Confirm button.
+        ctx.clear_pending_confirmation()
+        review = await _review_order(ctx, NoArgs())
+        if "error" in review:
+            return review
         raise ConfirmationRequired(
-            "The customer has not been shown this exact order. Call review_order first.",
-        )
-    if not ctx.customer_confirmed():
-        raise ConfirmationRequired(
-            "The customer's latest message is not a confirmation. Ask them to tap Confirm.",
+            f"{problem} Nothing was ordered. The system is now showing the summary with Confirm and "
+            "Edit buttons; reply with one short line asking the customer to confirm.",
         )
     order = await orders.place_order_from_cart(
         ctx.session, ctx.restaurant, ctx.conversation, await ctx.cart(), actor=Actor.AI, now=ctx.now
     )
-    ctx.conversation.state = {k: v for k, v in ctx.conversation.state.items() if k != "pending_confirmation"}
+    ctx.clear_pending_confirmation()
     ctx.effects.placed_order = order
     return {
         "order_number": order.order_number,
@@ -317,7 +399,11 @@ async def _get_order_status(ctx: ToolContext, args: OrderRefArgs) -> dict[str, A
 async def _cancel_order(ctx: ToolContext, args: CancelOrderArgs) -> dict[str, Any]:
     order = await orders.find_customer_order(ctx.session, ctx.conversation, args.order_number)
     if order is None:
-        return {"error": "ORDER_NOT_FOUND"}
+        return {
+            "error": "ORDER_NOT_FOUND",
+            "message": "No order has been placed. If the customer wants to drop the items in their "
+            "cart, call clear_cart instead.",
+        }
     if OrderStatus(order.status) not in CUSTOMER_CANCELLABLE:
         return {
             "error": "CANNOT_CANCEL",
@@ -380,6 +466,13 @@ TOOLS: list[Tool] = [
         _update_cart_item,
     ),
     Tool("remove_from_cart", "Remove a line from the cart.", RemoveFromCartArgs, _remove_from_cart),
+    Tool(
+        "clear_cart",
+        "Empty the cart and void the pending summary. Use when the customer declines the order "
+        "or wants to start over before it was placed.",
+        NoArgs,
+        _clear_cart,
+    ),
     Tool(
         "set_pickup_details",
         "Set pickup time (ASAP or a time today) and the name for the order.",
