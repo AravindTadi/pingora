@@ -50,6 +50,7 @@ class OrderSummaryOut(ORMModel):
 class OrderOut(OrderSummaryOut):
     restaurant_id: uuid.UUID
     customer_id: uuid.UUID
+    customer_phone: str | None = None
     fulfillment_type: str
     subtotal_minor: int
     tax_minor: int

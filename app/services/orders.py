@@ -25,7 +25,7 @@ from app.models import (
     Restaurant,
 )
 from app.services import cart as cart_service
-from app.services import hours
+from app.services import hours, printing
 from app.services.errors import (
     ConcurrencyConflict,
     InvalidTransition,
@@ -153,6 +153,8 @@ async def place_order_from_cart(
     cart_service.clear(cart)
     cart.generation += 1
     await session.flush()
+    # Same transaction as the order: an order can never exist without its receipt job.
+    await printing.enqueue_for_new_order(session, order)
     return order
 
 
