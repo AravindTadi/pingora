@@ -10,15 +10,19 @@ from fastapi.responses import JSONResponse
 
 from app.ai.llm import LLMClient, build_llm_client
 from app.ai.orchestrator import Orchestrator
-from app.api.routes import health, menu, orders, printing, restaurants, webhooks
+from app.api.routes import access, health, menu, orders, printing, restaurants, webhooks
 from app.channels.types import ChannelSender
 from app.config import Settings, get_settings
 from app.db.session import dispose_engine, init_engine
+from app.integrations.secrets import DefaultSecretStore, SecretStore
 from app.integrations.twilio.client import TwilioWhatsAppClient
+from app.integrations.twilio.credentials import TwilioCredentialResolver
+from app.integrations.twilio.provisioning import TwilioProvisioningClient
 from app.integrations.whatsapp.client import WhatsAppClient
 from app.logging_config import configure_logging, get_logger
 from app.services.errors import DomainError
 from app.services.notifications import NotificationService, OutboxRelay
+from app.services.onboarding import TwilioSubaccountOnboarding, WhatsAppOnboarding
 from app.worker.processor import InboundProcessor
 from app.worker.queue import LocalQueue
 
@@ -30,6 +34,8 @@ def create_app(
     *,
     llm: LLMClient | None = None,
     sender: ChannelSender | None = None,
+    secret_store: SecretStore | None = None,
+    onboarding: WhatsAppOnboarding | None = None,
 ) -> FastAPI:
     settings = settings or get_settings()
     configure_logging(settings)
@@ -37,14 +43,23 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         sessionmaker = init_engine(settings)
+        # Per-restaurant Twilio credentials: read from the secret store, cached in memory.
+        # One resolver serves webhook verification, sending and onboarding.
+        secrets = secret_store or DefaultSecretStore(settings)
+        twilio_credentials = TwilioCredentialResolver(settings, secrets)
+        whatsapp_onboarding = onboarding
         if sender is not None:
             channel_sender: ChannelSender = sender
         elif settings.whatsapp_provider == "meta":
             channel_sender = WhatsAppClient(settings)
         else:
-            channel_sender = TwilioWhatsAppClient(settings)
+            channel_sender = TwilioWhatsAppClient(settings, credentials=twilio_credentials)
             if not settings.twilio_credentials_configured:
                 log.warning("twilio.not_configured", hint="set TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN")
+        if whatsapp_onboarding is None and settings.whatsapp_provider == "twilio":
+            whatsapp_onboarding = TwilioSubaccountOnboarding(
+                settings, TwilioProvisioningClient(settings), secrets, twilio_credentials
+            )
         orchestrator = Orchestrator(llm or build_llm_client(settings), settings)
         processor = InboundProcessor(sessionmaker, orchestrator, channel_sender)
         queue = LocalQueue(processor.handle, settings.worker_concurrency, on_dead_letter=processor.on_dead_letter)
@@ -53,6 +68,8 @@ def create_app(
         app.state.settings = settings
         app.state.sessionmaker = sessionmaker
         app.state.channel_sender = channel_sender
+        app.state.twilio_credentials = twilio_credentials
+        app.state.whatsapp_onboarding = whatsapp_onboarding
         app.state.inbound_queue = queue
         app.state.processor = processor
         app.state.outbox_relay = relay
@@ -70,9 +87,10 @@ def create_app(
         finally:
             await queue.stop()
             await relay.stop()
-            close = getattr(channel_sender, "aclose", None)
-            if close is not None:
-                await close()
+            for closable in (channel_sender, whatsapp_onboarding):
+                close = getattr(closable, "aclose", None)
+                if close is not None:
+                    await close()
             await dispose_engine()
 
     app = FastAPI(
@@ -89,6 +107,7 @@ def create_app(
     app.include_router(health.router)
     app.include_router(webhooks.router)
     app.include_router(restaurants.router)
+    app.include_router(access.router)
     app.include_router(menu.router)
     app.include_router(orders.router)
     app.include_router(printing.router)

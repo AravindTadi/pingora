@@ -7,7 +7,9 @@ from datetime import datetime, time
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from app.models.access import Role
 
 
 class ORMModel(BaseModel):
@@ -107,6 +109,10 @@ class PauseRequest(BaseModel):
     minutes: int = Field(..., ge=0, le=24 * 60, description="0 resumes ordering immediately")
 
 
+def _sender_digits(value: str) -> str:
+    return "".join(ch for ch in value.strip().removeprefix("whatsapp:") if ch in "0123456789")
+
+
 class ChannelAccountCreate(BaseModel):
     external_id: str = Field(
         ...,
@@ -118,14 +124,54 @@ class ChannelAccountCreate(BaseModel):
     )
     display_phone: str | None = None
     channel: str = "whatsapp"
+    provider_account_sid: str | None = Field(
+        None,
+        pattern=r"^AC[0-9a-fA-F]{32}$",
+        description=(
+            "The Twilio subaccount that owns this sender. Leave empty for a sender on the platform "
+            "Twilio account, such as the Sandbox."
+        ),
+    )
+    credentials_secret_arn: str | None = Field(
+        None,
+        max_length=2048,
+        description=(
+            "Where the subaccount's credentials are stored: an AWS Secrets Manager ARN whose value is "
+            '{"account_sid": "AC...", "auth_token": "..."}. Required with provider_account_sid. '
+            "The credentials themselves are never sent to this API."
+        ),
+    )
 
     @field_validator("external_id")
     @classmethod
     def _digits_only(cls, value: str) -> str:
         """Store one spelling of the sender, the one webhooks are matched against."""
-        digits = "".join(ch for ch in value.strip().removeprefix("whatsapp:") if ch in "0123456789")
+        digits = _sender_digits(value)
         if not 5 <= len(digits) <= 32:
             raise ValueError("external_id must be a WhatsApp number or phone_number_id (5 to 32 digits)")
+        return digits
+
+    @model_validator(mode="after")
+    def _subaccount_needs_credentials(self) -> ChannelAccountCreate:
+        if bool(self.provider_account_sid) != bool(self.credentials_secret_arn):
+            raise ValueError("provider_account_sid and credentials_secret_arn must be given together")
+        return self
+
+
+class WhatsAppOnboardRequest(BaseModel):
+    """What Meta Embedded Signup returns for a restaurant's number."""
+
+    phone_number: str = Field(..., description="The number to connect, e.g. '+15125550142'. Stored as digits only.")
+    waba_id: str = Field(..., pattern=r"^[0-9]{5,32}$", description="The restaurant's WhatsApp Business Account id.")
+    display_name: str = Field(..., min_length=1, max_length=100, description="The WhatsApp profile name.")
+    display_phone: str | None = Field(None, max_length=32)
+
+    @field_validator("phone_number")
+    @classmethod
+    def _e164_digits(cls, value: str) -> str:
+        digits = _sender_digits(value)
+        if not 5 <= len(digits) <= 15:
+            raise ValueError("phone_number must be a phone number with country code (5 to 15 digits)")
         return digits
 
 
@@ -135,6 +181,44 @@ class ChannelAccountOut(ORMModel):
     external_id: str
     display_phone: str | None
     status: str
+    # The Twilio subaccount SID is an identifier, not a secret. The credentials reference
+    # is deliberately not returned.
+    provider_account_sid: str | None = None
+    provider_metadata: dict[str, Any] = {}
+
+
+# --- API keys ---------------------------------------------------------------------------------
+
+
+class ApiKeyCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=100, description="Who or what uses it, e.g. 'Kitchen tablet'.")
+    role: Role
+    restaurant_id: uuid.UUID | None = Field(None, description="Limit the key to one restaurant of the tenant.")
+    expires_at: datetime | None = None
+
+
+class ApiKeyOut(ORMModel):
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    name: str
+    role: str
+    restaurant_id: uuid.UUID | None
+    created_at: datetime
+    last_used_at: datetime | None
+    expires_at: datetime | None
+    revoked_at: datetime | None
+
+
+class ApiKeyCreated(ApiKeyOut):
+    token: str = Field(..., description="The key itself. Shown once: only a hash is stored.")
+
+
+class WhoAmI(BaseModel):
+    kind: str  # "platform" or "tenant"
+    tenant_id: uuid.UUID | None
+    restaurant_id: uuid.UUID | None
+    role: str | None
+    permissions: list[str]
 
 
 # --- Menu -------------------------------------------------------------------------------------

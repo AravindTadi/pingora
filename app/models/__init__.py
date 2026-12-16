@@ -1,5 +1,6 @@
 """SQLAlchemy models. Importing this package registers every table on ``Base.metadata``."""
 
+from app.models.access import ApiKey, Role
 from app.models.base import Base
 from app.models.conversation import (
     Cart,
@@ -24,6 +25,7 @@ from app.models.order import (
 from app.models.printing import PrintJob, PrintJobReason, PrintJobStatus, PrintStation
 from app.models.restaurant import (
     ChannelAccount,
+    ChannelAccountStatus,
     ChannelType,
     FulfillmentType,
     OperatingHours,
@@ -38,9 +40,11 @@ ROUTING_TABLES = ("tenant", "restaurant", "channel_account")
 __all__ = [
     "ROUTING_TABLES",
     "Actor",
+    "ApiKey",
     "Base",
     "Cart",
     "ChannelAccount",
+    "ChannelAccountStatus",
     "ChannelType",
     "Conversation",
     "ConversationStatus",
@@ -67,6 +71,7 @@ __all__ = [
     "PrintJobStatus",
     "PrintStation",
     "Restaurant",
+    "Role",
     "Tenant",
     "TenantStatus",
 ]

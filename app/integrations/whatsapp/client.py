@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 
-from app.channels.types import OutboundMessage, SendResult
+from app.channels.types import OutboundMessage, SenderAccount, SendResult
 from app.config import Settings
 from app.logging_config import get_logger
 
@@ -99,16 +99,16 @@ class WhatsAppClient:
         message_id = (data.get("messages") or [{}])[0].get("id")
         return SendResult(channel_message_id=message_id, ok=True)
 
-    async def send(self, *, account_external_id: str, recipient_id: str, message: OutboundMessage) -> SendResult:
-        return await self._post(account_external_id, self.build_payload(recipient_id, message))
+    async def send(self, *, account: SenderAccount, recipient_id: str, message: OutboundMessage) -> SendResult:
+        return await self._post(account.external_id, self.build_payload(recipient_id, message))
 
     async def send_template(
-        self, *, account_external_id: str, recipient_id: str, template_name: str, language: str, params: list[str]
+        self, *, account: SenderAccount, recipient_id: str, template_name: str, language: str, params: list[str]
     ) -> SendResult:
         payload = self.build_template_payload(recipient_id, template_name, language, params)
-        return await self._post(account_external_id, payload)
+        return await self._post(account.external_id, payload)
 
-    async def mark_read(self, *, account_external_id: str, channel_message_id: str) -> None:
+    async def mark_read(self, *, account: SenderAccount, channel_message_id: str) -> None:
         """Mark the customer's message read and show a typing indicator while the AI works."""
         payload = {
             "messaging_product": "whatsapp",
@@ -116,6 +116,6 @@ class WhatsAppClient:
             "message_id": channel_message_id,
             "typing_indicator": {"type": "text"},
         }
-        result = await self._post(account_external_id, payload)
+        result = await self._post(account.external_id, payload)
         if not result.ok:
             log.debug("whatsapp.mark_read_failed", error=result.error)

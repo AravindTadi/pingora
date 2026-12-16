@@ -6,12 +6,19 @@ Only the provider selected by ``WHATSAPP_PROVIDER`` is served. Each handler veri
 provider's signature, dedupes by provider message id, stores the inbound message, enqueues
 it and answers at once. The AI runs in the background and replies through the provider's
 REST API.
+
+Twilio requests are authenticated per account. A request names its Twilio account
+(``AccountSid``) and our sender (``To``, or ``From`` on a delivery report). The sender's
+channel account says which Twilio account owns it, and the signature must verify with that
+account's own auth token. Only then is the message stored, in that channel account's
+tenant. A sender without a subaccount (the Twilio Sandbox) belongs to the platform account
+from the environment.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Annotated
 from urllib.parse import parse_qsl
 
@@ -26,6 +33,12 @@ from app.channels.types import InboundJob, InboundMessage, ParsedWebhook, Status
 from app.config import Settings, get_settings
 from app.db.session import get_sessionmaker, set_tenant
 from app.integrations.twilio import webhook as twilio
+from app.integrations.twilio.credentials import (
+    CredentialsUnavailable,
+    TwilioCredentialResolver,
+    TwilioCredentials,
+    platform_credentials,
+)
 from app.integrations.whatsapp.webhook import parse_webhook, verify_signature
 from app.logging_config import get_logger
 from app.models import ChannelAccount, ChannelType, Message
@@ -40,6 +53,9 @@ MAX_INBOUND_TEXT_CHARS = 8000
 router = APIRouter(prefix="/v1/webhooks", tags=["webhooks"])
 
 _FAILED_STATUSES = frozenset({"failed", "undelivered"})
+
+# Finds the channel account for a provider's sender id, or None.
+AccountLookup = Callable[[str], Awaitable[ChannelAccount | None]]
 
 
 def _require_provider(provider: str) -> Callable[[Settings], None]:
@@ -59,8 +75,14 @@ def _twiml(body: str = twilio.EMPTY_TWIML) -> Response:
     return Response(content=body, media_type=twilio.TWIML_MEDIA_TYPE)
 
 
-async def _twilio_request(request: Request, settings: Settings, public_url: str) -> ParsedWebhook:
-    """Read, authenticate and parse one Twilio request."""
+async def _twilio_request(
+    request: Request, settings: Settings, public_url: str
+) -> tuple[ParsedWebhook, ChannelAccount | None]:
+    """Read, authenticate and parse one Twilio request.
+
+    Returns the parsed request and the channel account it was verified for (None when our
+    sender is not connected to any restaurant; such a request is acknowledged and dropped).
+    """
     # Twilio posts application/x-www-form-urlencoded; parsed here without python-multipart.
     try:
         fields = parse_qsl((await request.body()).decode("utf-8"), keep_blank_values=True)
@@ -68,23 +90,20 @@ async def _twilio_request(request: Request, settings: Settings, public_url: str)
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid form body") from exc
     form: ImmutableMultiDict[str, str] = ImmutableMultiDict(fields)
 
+    # Unverified so far: these two fields only select whose credentials must have signed.
+    claimed_sid = form.get("AccountSid") or ""
+    number = twilio.business_number(form)
+    account = await _account_for(number) if number else None
+
+    if account is not None and account.provider_account_sid and account.provider_account_sid != claimed_sid:
+        # Our sender belongs to one Twilio subaccount; no other account may speak for it.
+        log.warning("twilio.account_mismatch", channel_account_external_id=account.external_id)
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Unknown Twilio account")
+
     if settings.twilio_verify_signature:
-        if not settings.twilio_credentials_configured:
-            # Placeholder or missing credentials are public knowledge: a signature made
-            # with them proves nothing, so no request is accepted until real ones are set.
-            log.warning("twilio.not_configured")
-            raise HTTPException(status.HTTP_403_FORBIDDEN, "Twilio credentials are not configured")
         url = public_url or str(request.url)
-        auth_token = settings.twilio_auth_token.get_secret_value()
-        if not twilio.verify_signature(auth_token, url, form, request.headers.get(twilio.SIGNATURE_HEADER)):
-            # The usual cause is a URL that differs from the one configured in Twilio.
-            log.warning("twilio.signature_invalid", url=url)
-            raise HTTPException(status.HTTP_403_FORBIDDEN, "Invalid Twilio signature")
-        # The signature proves the request was signed with our auth token; the account
-        # in the payload must be the one that token belongs to.
-        if form.get("AccountSid") != settings.twilio_account_sid:
-            log.warning("twilio.account_mismatch")
-            raise HTTPException(status.HTTP_403_FORBIDDEN, "Unknown Twilio account")
+        signature = request.headers.get(twilio.SIGNATURE_HEADER)
+        await _verify_twilio_signature(request, settings, form, url, signature, claimed_sid, account)
 
     try:
         parsed = twilio.parse_form(form)
@@ -92,18 +111,83 @@ async def _twilio_request(request: Request, settings: Settings, public_url: str)
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
     if not parsed.messages and not parsed.statuses:
         log.warning("twilio.unsupported_address", message_sid=form.get("MessageSid"))
-    return parsed
+    return parsed, account
+
+
+async def _verify_twilio_signature(
+    request: Request,
+    settings: Settings,
+    form: ImmutableMultiDict[str, str],
+    url: str,
+    signature: str | None,
+    claimed_sid: str,
+    account: ChannelAccount | None,
+) -> None:
+    """Raise 403 unless the request was signed by the Twilio account that owns our sender."""
+    resolver: TwilioCredentialResolver = request.app.state.twilio_credentials
+
+    if account is not None and account.provider_account_sid:
+        # A restaurant's own subaccount: only that subaccount's auth token is accepted.
+        sender = account.sender_account()
+        try:
+            credentials = await resolver.for_account(sender)
+            valid = twilio.verify_signature(credentials.auth_token, url, form, signature)
+            if not valid and signature:
+                # The token may have been rotated since it was cached: read it again, once.
+                rotated = await resolver.for_account(sender, refresh=True)
+                valid = rotated != credentials and twilio.verify_signature(rotated.auth_token, url, form, signature)
+        except CredentialsUnavailable as exc:
+            # Not the caller's fault and not proof of anything: fail closed, and let it be retried.
+            log.error("twilio.credentials_unavailable", channel_account_id=str(account.id), reason=str(exc))
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE, "Twilio credentials are unavailable for this sender"
+            ) from exc
+        if not valid:
+            log.warning("twilio.signature_invalid", url=url, channel_account_id=str(account.id))
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "Invalid Twilio signature")
+        return
+
+    # The platform's own account: the Sandbox, senders connected before subaccounts, and
+    # requests for a number that is not connected at all.
+    platform: TwilioCredentials | None = platform_credentials(settings)
+    if platform is None:
+        # Placeholder or missing credentials are public knowledge: a signature made
+        # with them proves nothing, so no request is accepted until real ones are set.
+        log.warning("twilio.not_configured")
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Twilio credentials are not configured")
+    if not twilio.verify_signature(platform.auth_token, url, form, signature):
+        # The usual cause is a URL that differs from the one configured in Twilio.
+        log.warning("twilio.signature_invalid", url=url)
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Invalid Twilio signature")
+    # The signature proves the request was signed with the platform auth token; the account
+    # in the payload must be the one that token belongs to.
+    if claimed_sid != platform.account_sid:
+        log.warning("twilio.account_mismatch")
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Unknown Twilio account")
+
+
+def _only(account: ChannelAccount | None) -> AccountLookup:
+    """A lookup that knows one account: the one the request was authenticated for.
+
+    A Twilio request is never routed by its sender number alone, so nothing in it can
+    reach a channel account other than the one whose credentials signed it.
+    """
+
+    async def lookup(external_id: str) -> ChannelAccount | None:
+        return account if account is not None and account.external_id == external_id else None
+
+    return lookup
 
 
 @router.post("/twilio/whatsapp", dependencies=[Depends(_require_provider("twilio"))])
 async def receive_twilio_whatsapp(request: Request, settings: SettingsDep) -> Response:
     """Inbound WhatsApp messages from Twilio ("When a message comes in")."""
-    parsed = await _twilio_request(request, settings, settings.twilio_webhook_url)
+    parsed, account = await _twilio_request(request, settings, settings.twilio_webhook_url)
     if settings.twilio_connectivity_test_reply and parsed.messages:
         # Connectivity test: prove the signed round trip with an inline TwiML reply.
         log.info("twilio.connectivity_test", message_sid=parsed.messages[0].channel_message_id)
         return _twiml(twilio.message_twiml(settings.twilio_connectivity_test_reply))
-    await _dispatch(request, parsed)
+    await _dispatch(request, parsed, _only(account))
     # 200 with empty TwiML once the message is stored: the reply goes out through the REST API.
     return _twiml()
 
@@ -111,11 +195,11 @@ async def receive_twilio_whatsapp(request: Request, settings: SettingsDep) -> Re
 @router.post("/twilio/status", dependencies=[Depends(_require_provider("twilio"))])
 async def receive_twilio_status(request: Request, settings: SettingsDep) -> Response:
     """Delivery reports from Twilio (the StatusCallback of the messages we send)."""
-    parsed = await _twilio_request(request, settings, settings.twilio_status_callback_url)
+    parsed, account = await _twilio_request(request, settings, settings.twilio_status_callback_url)
     if parsed.messages:
         log.warning("twilio.message_on_status_endpoint", message_sid=parsed.messages[0].channel_message_id)
     for status_update in parsed.statuses:
-        await _record_status(status_update)
+        await _record_status(status_update, _only(account))
     return _twiml()
 
 
@@ -148,7 +232,7 @@ async def receive_whatsapp(request: Request, settings: SettingsDep) -> dict[str,
     except json.JSONDecodeError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid JSON") from exc
 
-    await _dispatch(request, parse_webhook(payload))
+    await _dispatch(request, parse_webhook(payload), _account_for)
     # Always 200 once the signature is valid: Meta retries anything else.
     return {"ok": True}
 
@@ -156,14 +240,14 @@ async def receive_whatsapp(request: Request, settings: SettingsDep) -> dict[str,
 # --- Shared ingestion ---------------------------------------------------------------------------
 
 
-async def _dispatch(request: Request, parsed: ParsedWebhook) -> None:
+async def _dispatch(request: Request, parsed: ParsedWebhook, lookup: AccountLookup) -> None:
     queue = request.app.state.inbound_queue
     for message in parsed.messages:
-        job = await _ingest(message)
+        job = await _ingest(message, lookup)
         if job is not None:
             await queue.enqueue(job)
     for status_update in parsed.statuses:
-        await _record_status(status_update)
+        await _record_status(status_update, lookup)
 
 
 async def _account_for(external_id: str) -> ChannelAccount | None:
@@ -177,9 +261,9 @@ async def _account_for(external_id: str) -> ChannelAccount | None:
         )
 
 
-async def _ingest(message: InboundMessage) -> InboundJob | None:
+async def _ingest(message: InboundMessage, lookup: AccountLookup) -> InboundJob | None:
     """Store one inbound message exactly once and return the job to enqueue for it."""
-    account = await _account_for(message.channel_account_external_id)
+    account = await lookup(message.channel_account_external_id)
     if account is None:
         log.warning("webhook.unknown_channel_account", channel_account_external_id=message.channel_account_external_id)
         return None
@@ -248,8 +332,8 @@ async def _already_stored(account: ChannelAccount, channel_message_id: str) -> b
         return found is not None
 
 
-async def _record_status(update_: StatusUpdate) -> None:
-    account = await _account_for(update_.channel_account_external_id)
+async def _record_status(update_: StatusUpdate, lookup: AccountLookup) -> None:
+    account = await lookup(update_.channel_account_external_id)
     if account is None or not update_.channel_message_id:
         return
     if update_.status in _FAILED_STATUSES:

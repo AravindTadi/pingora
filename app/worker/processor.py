@@ -50,7 +50,7 @@ class InboundProcessor:
             )
             await session.commit()
 
-            result = await self._sender.send(account_external_id=account, recipient_id=recipient, message=outbound)
+            result = await self._sender.send(account=account, recipient_id=recipient, message=outbound)
             out_row.channel_message_id = result.channel_message_id
             out_row.delivery_status = "sent" if result.ok else "failed"
             await session.commit()
@@ -63,15 +63,21 @@ class InboundProcessor:
         conversation = await conversations.get_conversation(session, job.tenant_id, job.conversation_id)
         pending = await conversations.pending_inbound(session, conversation)
         if not pending:
-            return None, "", "", conversation  # already handled together with an earlier job
+            return None, None, "", conversation  # already handled together with an earlier job
 
+        # channel_account is outside row-level security and carries credentials, so the
+        # tenant is checked here explicitly: a reply can only ever use its own tenant's sender.
         account = await session.scalar(
-            select(ChannelAccount).where(ChannelAccount.id == conversation.channel_account_id)
+            select(ChannelAccount).where(
+                ChannelAccount.tenant_id == job.tenant_id, ChannelAccount.id == conversation.channel_account_id
+            )
         )
         customer = await session.scalar(
             select(Customer).where(Customer.tenant_id == job.tenant_id, Customer.id == conversation.customer_id)
         )
         assert account is not None and customer is not None
+        # Replies leave from the number the customer wrote to, with that number's credentials.
+        sender_account = account.sender_account()
         recipient = customer.wa_id or customer.phone_e164.lstrip("+")
 
         now = datetime.now(UTC)
@@ -82,11 +88,11 @@ class InboundProcessor:
 
         last_id = pending[-1].channel_message_id
         if last_id:
-            await self._sender.mark_read(account_external_id=account.external_id, channel_message_id=last_id)
+            await self._sender.mark_read(account=sender_account, channel_message_id=last_id)
 
         if conversation.ai_paused:
             log.info("worker.ai_paused", conversation_id=str(conversation.id))
-            return None, account.external_id, recipient, conversation
+            return None, sender_account, recipient, conversation
 
         restaurant = await catalog.get_restaurant(session, conversation.restaurant_id)
         result = await self._orchestrator.run_turn(
@@ -102,7 +108,7 @@ class InboundProcessor:
             notes=result.notes,
             placed_order=result.effects.placed_order.order_number if result.effects.placed_order else None,
         )
-        return result.outbound, account.external_id, recipient, conversation
+        return result.outbound, sender_account, recipient, conversation
 
     async def on_dead_letter(self, job: InboundJob) -> None:
         """All retries failed: tell the customer instead of leaving them on read."""
@@ -111,14 +117,17 @@ class InboundProcessor:
                 await set_tenant(session, job.tenant_id)
                 conversation = await conversations.get_conversation(session, job.tenant_id, job.conversation_id)
                 account = await session.scalar(
-                    select(ChannelAccount).where(ChannelAccount.id == conversation.channel_account_id)
+                    select(ChannelAccount).where(
+                        ChannelAccount.tenant_id == job.tenant_id,
+                        ChannelAccount.id == conversation.channel_account_id,
+                    )
                 )
                 customer = await session.scalar(select(Customer).where(Customer.id == conversation.customer_id))
                 if account and customer:
                     restaurant = await catalog.get_restaurant(session, conversation.restaurant_id)
                     reply = with_phone(FALLBACK_REPLY, restaurant)
                     await self._sender.send(
-                        account_external_id=account.external_id,
+                        account=account.sender_account(),
                         recipient_id=customer.wa_id or customer.phone_e164.lstrip("+"),
                         message=OutboundMessage(text=reply),
                     )

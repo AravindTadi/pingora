@@ -10,7 +10,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
-from app.api.deps import RestaurantDep, SessionDep
+from app.api.deps import ConversationsRead, ConversationsWrite, OrdersRead, OrdersWrite, SessionDep
 from app.channels.types import OutboundMessage
 from app.models import Actor, ChannelAccount, Conversation, Customer, Message, Order, OrderStatus
 from app.schemas.order import (
@@ -33,7 +33,7 @@ def _http(exc: DomainError) -> HTTPException:
 
 @router.get("/orders", response_model=list[OrderSummaryOut])
 async def list_orders(
-    restaurant: RestaurantDep,
+    restaurant: OrdersRead,
     session: SessionDep,
     status_filter: Annotated[list[OrderStatus] | None, Query(alias="status")] = None,
     since: datetime | None = None,
@@ -54,7 +54,7 @@ async def list_orders(
 
 
 @router.get("/orders/{order_id}", response_model=OrderOut)
-async def get_order(order_id: uuid.UUID, restaurant: RestaurantDep, session: SessionDep) -> Order:
+async def get_order(order_id: uuid.UUID, restaurant: OrdersRead, session: SessionDep) -> Order:
     try:
         return await orders.get_order(session, restaurant.tenant_id, order_id, restaurant_id=restaurant.id)
     except DomainError as exc:
@@ -63,7 +63,7 @@ async def get_order(order_id: uuid.UUID, restaurant: RestaurantDep, session: Ses
 
 @router.post("/orders/{order_id}/transitions", response_model=OrderOut)
 async def transition_order(
-    order_id: uuid.UUID, body: TransitionRequest, restaurant: RestaurantDep, session: SessionDep
+    order_id: uuid.UUID, body: TransitionRequest, restaurant: OrdersWrite, session: SessionDep
 ) -> Order:
     """The single endpoint for Accept / Reject / Start / Ready / Picked up / Cancel."""
     try:
@@ -87,7 +87,7 @@ async def transition_order(
 
 @router.get("/conversations", response_model=list[ConversationOut])
 async def list_conversations(
-    restaurant: RestaurantDep,
+    restaurant: ConversationsRead,
     session: SessionDep,
     needs_human: bool | None = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
@@ -105,7 +105,7 @@ async def list_conversations(
 
 @router.get("/conversations/{conversation_id}/messages", response_model=list[MessageOut])
 async def conversation_messages(
-    conversation_id: uuid.UUID, restaurant: RestaurantDep, session: SessionDep
+    conversation_id: uuid.UUID, restaurant: ConversationsRead, session: SessionDep
 ) -> list[Message]:
     """Full transcript including tool calls, for support and debugging."""
     conversation = await conversations.get_conversation(session, restaurant.tenant_id, conversation_id)
@@ -116,7 +116,7 @@ async def conversation_messages(
 
 @router.post("/conversations/{conversation_id}/messages", response_model=MessageOut, status_code=201)
 async def staff_reply(
-    conversation_id: uuid.UUID, body: StaffReply, request: Request, restaurant: RestaurantDep, session: SessionDep
+    conversation_id: uuid.UUID, body: StaffReply, request: Request, restaurant: ConversationsWrite, session: SessionDep
 ) -> Message:
     """Reply as a human. Pauses the AI for this conversation until resume-ai is called."""
     conversation = await session.scalar(
@@ -126,13 +126,17 @@ async def staff_reply(
     )
     if conversation is None or conversation.restaurant_id != restaurant.id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
-    account = await session.scalar(select(ChannelAccount).where(ChannelAccount.id == conversation.channel_account_id))
+    account = await session.scalar(
+        select(ChannelAccount).where(
+            ChannelAccount.tenant_id == restaurant.tenant_id, ChannelAccount.id == conversation.channel_account_id
+        )
+    )
     if account is None:
         raise HTTPException(status.HTTP_409_CONFLICT, "Conversation has no channel account")
     customer: Customer = conversation.customer
     conversation.ai_paused = True
     result = await request.app.state.channel_sender.send(
-        account_external_id=account.external_id,
+        account=account.sender_account(),
         recipient_id=customer.wa_id or customer.phone_e164.lstrip("+"),
         message=OutboundMessage(text=body.text),
     )
@@ -148,7 +152,7 @@ async def staff_reply(
 
 
 @router.post("/conversations/{conversation_id}/resume-ai", response_model=ConversationOut)
-async def resume_ai(conversation_id: uuid.UUID, restaurant: RestaurantDep, session: SessionDep) -> Conversation:
+async def resume_ai(conversation_id: uuid.UUID, restaurant: ConversationsWrite, session: SessionDep) -> Conversation:
     conversation = await conversations.get_conversation(session, restaurant.tenant_id, conversation_id)
     conversation.ai_paused = False
     conversation.needs_human = False

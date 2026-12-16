@@ -44,6 +44,24 @@ def verify_signature(auth_token: str, url: str, params: Mapping[str, str], heade
     return bool(RequestValidator(auth_token).validate(url, params, header_value))
 
 
+def _delivery_status(form: Mapping[str, str]) -> str | None:
+    """The status of a delivery report, or None when the request is an inbound message."""
+    status = (form.get("MessageStatus") or form.get("SmsStatus") or "").lower()
+    return status if status and status not in _INBOUND_STATUSES else None
+
+
+def business_number(form: Mapping[str, str]) -> str | None:
+    """The digits of our own sender in this request: ``To`` on an inbound message, ``From``
+    on a delivery report. None when that address is not a WhatsApp phone number.
+
+    Read before the signature is checked, to choose whose credentials must have signed the
+    request. It decides nothing by itself: a request is only accepted once that signature
+    is valid.
+    """
+    address = form.get("From") if _delivery_status(form) else form.get("To")
+    return whatsapp_digits(address or "")
+
+
 def message_twiml(text: str) -> str:
     """TwiML that replies with one message, for the connectivity test."""
     response = MessagingResponse()
@@ -91,8 +109,8 @@ def parse_form(form: Mapping[str, str]) -> ParsedWebhook:
     if not message_sid or not from_address:
         raise TwilioPayloadError("MessageSid and From are required")
 
-    status = (form.get("MessageStatus") or form.get("SmsStatus") or "").lower()
-    if status and status not in _INBOUND_STATUSES:
+    status = _delivery_status(form)
+    if status:
         # Delivery report: "From" is our sender, "To" (when present) the customer.
         sender = whatsapp_digits(from_address)
         if sender is None:

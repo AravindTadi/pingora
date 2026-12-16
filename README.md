@@ -4,10 +4,12 @@ AI-powered ordering for restaurants over WhatsApp. Customers chat in plain langu
 (on Amazon Bedrock) helps them browse the menu, build a pickup order and place it; the kitchen
 accepts and updates the order; customers get status messages on WhatsApp.
 
-**MVP scope:** one restaurant, pickup only, pay at the counter, WhatsApp channel, US region.
-The data model is multi-tenant from day one (every row carries `tenant_id`, enforced by
-Postgres row-level security), so onboarding more restaurants later is configuration, not a
-data migration.
+**Scope:** pickup only, pay at the counter, WhatsApp channel, US region. The platform is
+multi-tenant: every row carries `tenant_id`, enforced by Postgres row-level security; each
+restaurant business can have its own WhatsApp number on its own Twilio subaccount, with its
+own credentials; and each has its own API keys with roles. See
+[One Twilio subaccount per restaurant business](#one-twilio-subaccount-per-restaurant-business)
+for what is verified and what still needs a live run.
 
 ## How it works
 
@@ -74,6 +76,8 @@ app/
     hours.py              opening hours, pickup-time rules (restaurant timezone)
     conversations.py      customers, conversations, message log, LLM history
     notifications.py      order-event notifications and the outbox relay
+    access.py             principals, roles, permissions and tenant API keys
+    onboarding.py         connecting a restaurant's WhatsApp number (provider-neutral)
   ai/
     llm.py                LLM interface, Claude client (Anthropic SDK) and the model router
     nova.py               Amazon Nova client (Bedrock Converse API)
@@ -83,11 +87,13 @@ app/
     guardrails.py         price grounding check
     safety.py             PII masking, content moderation, customer-text wrapping
     fake_llm.py           scripted/echo models for tests and offline runs
-  integrations/twilio/    Twilio adapter (default): REST client, webhook parsing, signature check
+  integrations/twilio/    Twilio adapter (default): REST client, webhook parsing, signature check,
+                          per-sender credentials, and (separately) subaccount provisioning
+  integrations/secrets.py secret store for per-restaurant credentials (AWS Secrets Manager)
   integrations/whatsapp/  Meta Cloud API adapter (WHATSAPP_PROVIDER=meta)
   channels/types.py       channel-neutral message types shared by both adapters
   worker/                 inbound queue and message processor
-  api/routes/             webhooks, restaurants, menu, orders & conversations, health
+  api/routes/             webhooks, restaurants, menu, orders & conversations, API keys, health
 alembic/                  migrations (schema + row-level security policies + grants)
 scripts/seed.py           sample restaurant: "Maple Street Grill", Austin TX, 37 items
 tests/                    pytest suite (runs against real PostgreSQL)
@@ -133,7 +139,7 @@ ruff check . && ruff format --check . && mypy app
 | `DATABASE_URL` | yes | local `restaurant_app` URL | Runtime DB role. Must **not** have `BYPASSRLS`, so row-level security applies. |
 | `DATABASE_ADMIN_URL` | yes | same as `DATABASE_URL` | Privileged role for migrations and the seed script. |
 | `DATABASE_APP_ROLE` | no | `restaurant_app` | Role that migrations grant table privileges to. |
-| `ADMIN_API_KEY` | yes | `change-me` | Shared key for the admin/staff API, sent as `X-Admin-Api-Key`. |
+| `ADMIN_API_KEY` | yes | `change-me` | The platform operator's key, sent as `X-Admin-Api-Key`. Restaurants use their own API keys (see [Access control](#access-control)). |
 | `LLM_PROVIDER` | no | `bedrock` | `fake` runs without AWS (echo replies). |
 | `AWS_REGION` | yes | `us-east-1` | Bedrock region. |
 | `AWS_PROFILE` / `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | one of | | Standard AWS credential chain; on ECS use the task role. |
@@ -142,8 +148,10 @@ ruff check . && ruff format --check . && mypy app
 | `BEDROCK_MAX_TOKENS` | no | `8000` | Output cap per model call. |
 | `WHATSAPP_PROVIDER` | no | `twilio` | `twilio` or `meta`. Only the selected provider's webhook routes are served. |
 | `WHATSAPP_SEND_ENABLED` | no | `true` | `false` logs outbound messages instead of sending them. |
-| `TWILIO_ACCOUNT_SID` | yes | | Account SID (`AC` + 32 hex characters). Until it is a real SID nothing is sent. |
-| `TWILIO_AUTH_TOKEN` | yes | | Auth token: authenticates sends and verifies `X-Twilio-Signature`. |
+| `TWILIO_ACCOUNT_SID` | yes | | The platform's own (parent) Account SID (`AC` + 32 hex characters): the Sandbox, and the account that creates subaccounts. Until it is a real SID nothing is sent from it. |
+| `TWILIO_AUTH_TOKEN` | yes | | The platform account's auth token. A restaurant's subaccount token is never set here: it is read from the secret store. |
+| `SECRETS_NAME_PREFIX` | no | `pingora` | New subaccount secrets are named `<prefix>/tenants/<tenant id>/twilio` in AWS Secrets Manager. |
+| `CREDENTIALS_CACHE_SECONDS` | no | `300` | How long a subaccount's credentials stay in memory before they are read again. |
 | `TWILIO_WEBHOOK_URL` | behind a proxy | request URL | The exact public inbound URL configured in Twilio, `https://<host>/v1/webhooks/twilio/whatsapp`. |
 | `TWILIO_STATUS_CALLBACK_URL` | for delivery reports | | The exact public status URL, `https://<host>/v1/webhooks/twilio/status`. Sent as `StatusCallback` with every message. |
 | `TWILIO_VERIFY_SIGNATURE` | no | `true` | Must stay `true` in production (the app refuses to start otherwise). |
@@ -206,9 +214,104 @@ Sandbox limits to expect: each tester must join, and rejoin after three days; th
 sends at most one message every three seconds; custom templates are not available. Staff
 alert numbers (`SEED_STAFF_ALERT_WHATSAPP`) must have joined the Sandbox too.
 
-Production needs a registered WhatsApp sender in place of the Sandbox number (connect it with
-`POST /v1/restaurants/{id}/channels`), approved templates, and one Twilio account for all
-senders: per-restaurant subaccounts and credentials are not implemented yet.
+Production needs a registered WhatsApp sender in place of the Sandbox number and approved
+templates. Each restaurant gets its own sender on its own Twilio subaccount, described next.
+
+### One Twilio subaccount per restaurant business
+
+Pingora's Twilio account is the parent. Each tenant (restaurant business) gets one
+subaccount, which Twilio maps to that business's WhatsApp Business Account, and each of its
+numbers is a WhatsApp sender inside that subaccount. This follows Twilio's
+[Tech Provider integration guide](https://www.twilio.com/docs/whatsapp/isv/tech-provider-program/integration-guide).
+
+A `channel_account` row describes one sender:
+
+| Column | Meaning |
+| --- | --- |
+| `external_id` | The sender's number, digits only. |
+| `provider_account_sid` | The Twilio subaccount that owns the sender. Empty = the platform account (the Sandbox, and every row from before subaccounts). |
+| `credentials_secret_arn` | An AWS Secrets Manager ARN for that subaccount's credentials, `{"account_sid": "AC...", "auth_token": "..."}`. Never the credentials themselves. |
+| `provider_metadata` | What onboarding learned: `waba_id`, `sender_sid`, `sender_status`. |
+| `status` | `active`, `pending` (subaccount exists, sender not registered yet) or `disabled`. Only `active` senders receive messages. |
+
+What the code guarantees:
+
+- **Inbound is routed by `AccountSid` + `To`.** The sender in `To` (`From` on a delivery
+  report) selects the channel account, the request's `AccountSid` must be the account that
+  owns it, and `X-Twilio-Signature` must verify with that account's own auth token. A
+  valid signature from any other account, the platform's included, is answered with 403.
+- **Outbound uses the same credentials.** A reply goes to
+  `/2010-04-01/Accounts/<subaccount SID>/Messages.json` with the subaccount's SID and auth
+  token. A subaccount sender never falls back to the platform credentials: if its secret
+  cannot be read the message is recorded as failed.
+- **A subaccount serves one tenant.** A database trigger refuses a `provider_account_sid`
+  or a `credentials_secret_arn` that another tenant already uses.
+- **Failing closed.** If the secret store is down, or the secret is for a different account
+  than the row says, webhooks for that sender get 503 and nothing is stored.
+- **Token rotation.** Credentials are cached for `CREDENTIALS_CACHE_SECONDS`. A signature
+  that fails triggers one fresh read (at most every 30 seconds per secret), so a rotated
+  token starts working without a restart.
+- **The Sandbox keeps working unchanged**: its row has no `provider_account_sid`, so it uses
+  `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` as before.
+
+The code is split so that messaging knows nothing about onboarding:
+
+| Module | Job |
+| --- | --- |
+| `app/integrations/twilio/client.py`, `webhook.py` | The messaging adapter: send, parse, verify. |
+| `app/integrations/twilio/credentials.py` | Which credentials belong to which sender (secret store + cache). |
+| `app/integrations/secrets.py` | The secret store: AWS Secrets Manager, or `env:NAME` outside production. |
+| `app/integrations/twilio/provisioning.py` | Twilio account provisioning: create a subaccount, register a sender. |
+| `app/services/onboarding.py` | Provider-neutral onboarding. `WhatsAppOnboarding` is the interface; `TwilioSubaccountOnboarding` implements it. Its input is what Meta Embedded Signup returns (WABA id + number), so the Embedded Signup front end, or a direct Meta Cloud API implementation, plugs in here. |
+
+Two ways to connect a restaurant's number, both for the platform operator only:
+
+```bash
+# 1. By hand: the subaccount and sender already exist and the credentials are in Secrets Manager.
+curl -X POST http://localhost:8000/v1/restaurants/$RID/channels -H "X-Admin-Api-Key: $ADMIN_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"external_id": "+15125550142", "provider_account_sid": "ACxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+       "credentials_secret_arn": "arn:aws:secretsmanager:us-east-1:123456789012:secret:pingora/tenants/<id>/twilio-AbCdEf"}'
+
+# 2. Provisioned: creates the tenant's subaccount if needed, stores its credentials, registers the sender.
+curl -X POST http://localhost:8000/v1/restaurants/$RID/channels/whatsapp/onboard -H "X-Admin-Api-Key: $ADMIN_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"phone_number": "+15125550142", "waba_id": "104857600001", "display_name": "Maple Street Grill"}'
+```
+
+The second call is safe to repeat: after a failure the number stays `pending` and the next
+call continues with the same subaccount. The app's AWS role needs
+`secretsmanager:GetSecretValue` on `<prefix>/tenants/*`, plus `CreateSecret` and
+`PutSecretValue` for provisioning.
+
+#### What is verified, and what is not
+
+| | Status |
+| --- | --- |
+| Account-specific signature validation, `AccountSid` + `To` routing, per-tenant deduplication, delivery reports, outbound with subaccount credentials, the single-tenant trigger, row-level security, API keys and roles | **Implemented and covered by the test suite** against a real PostgreSQL (`tests/test_twilio_subaccounts.py`, `tests/test_access.py`). |
+| Twilio's REST API (Messages, Accounts, Senders) | **Mocked** in tests with an HTTP mock transport. Webhook signatures are produced by Twilio's own SDK validator, not by Twilio. |
+| AWS Secrets Manager | **Mocked**: an in-memory store in tests, and a stubbed boto3 client for `AwsSecretsManagerStore`. |
+| Subaccount creation and sender registration (`/channels/whatsapp/onboard`) | **Implemented to Twilio's documented API, mocked, never run against Twilio.** It needs an approved Tech Provider setup first. |
+| Anything with a real Twilio subaccount, a real WhatsApp sender or real AWS | **Not live-tested.** Only the Sandbox on the platform account was ever exercised live, before this change. |
+
+Still required before production:
+
+1. Meta and Twilio approvals from the integration guide: Meta business verification, a Meta
+   app with App Review and Access Verification, Tech Provider onboarding, and the Twilio
+   Partner Solution (which gives the Partner Solution ID and Embedded Signup Configuration ID).
+2. The Embedded Signup front end (Facebook Login for Business) that produces the `waba_id`
+   and phone number, and the OTP step for numbers that need verification.
+3. A live end-to-end run with one real subaccount and sender, including a sender going from
+   `CREATING` to `ONLINE` (the stored `sender_status` is not refreshed yet).
+4. Approved message templates per subaccount: Content SIDs belong to the account that
+   created them.
+5. Operations for a subaccount's life cycle: suspend and close, auth-token rotation as a
+   procedure, and cleaning up a subaccount whose credentials could not be stored (the SID is
+   logged as `onboarding.orphan_subaccount`).
+6. Twilio webhook shared keys (`X-Twilio-Webhooks-Signature-Settings`, HMAC-SHA256) are not
+   supported; requests must be signed with the account auth token.
+7. Sign-in for people. API keys cover services, tablets and scripts; a dashboard needs user
+   accounts (SSO or JWT) that resolve to the same `Principal`.
 
 ### Using the Meta Cloud API instead
 
@@ -237,19 +340,24 @@ old history never fails a request. A restaurant can override the model in
 
 ## API overview
 
-All admin/staff routes need `X-Admin-Api-Key`. Interactive docs at `/docs`.
+Admin and staff routes need the platform key (`X-Admin-Api-Key`) or a tenant API key
+(`Authorization: Bearer ...`); see [Access control](#access-control). Interactive docs at `/docs`.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
 | POST | `/v1/webhooks/twilio/whatsapp` | Twilio: inbound WhatsApp messages (answers with TwiML) |
 | POST | `/v1/webhooks/twilio/status` | Twilio: delivery reports for the messages we send |
 | GET / POST | `/v1/webhooks/whatsapp` | Meta (`WHATSAPP_PROVIDER=meta` only): verification handshake / inbound messages and statuses |
-| POST / GET | `/v1/admin/tenants` | Create / list tenants |
-| GET / POST | `/v1/restaurants` | List / create restaurants |
+| POST / GET | `/v1/admin/tenants` | Create / list tenants (platform only) |
+| GET / POST | `/v1/restaurants` | List (a tenant key sees its own) / create (platform only) |
 | GET / PATCH | `/v1/restaurants/{rid}` | Profile, tax, prep time, persona, settings |
 | PUT | `/v1/restaurants/{rid}/hours` | Weekly opening hours |
 | POST | `/v1/restaurants/{rid}/pause` | Pause ordering for N minutes |
-| GET / POST | `/v1/restaurants/{rid}/channels` | Connected WhatsApp numbers |
+| GET / POST | `/v1/restaurants/{rid}/channels` | Connected WhatsApp numbers / connect an existing sender (platform only) |
+| POST | `/v1/restaurants/{rid}/channels/whatsapp/onboard` | Provision a Twilio subaccount and WhatsApp sender (platform only) |
+| POST / GET | `/v1/tenants/{tid}/api-keys` | Create (token shown once) / list a tenant's API keys |
+| DELETE | `/v1/tenants/{tid}/api-keys/{kid}` | Revoke a key |
+| GET | `/v1/auth/whoami` | The caller's tenant, role and permissions |
 | GET | `/v1/restaurants/{rid}/menu` | Full menu tree |
 | POST / PATCH / DELETE | `/v1/restaurants/{rid}/menus[/{id}]`, `/menus/{id}/categories`, `/categories/{id}` | Menus and categories. DELETE answers 409 (`MENU_NOT_EMPTY` / `CATEGORY_NOT_EMPTY`) while any item, archived or not, is still inside: move the items out first |
 | POST / GET / PATCH / DELETE | `/v1/restaurants/{rid}/items[/{id}]` | Items with option groups (delete archives). PATCH with `option_groups` sends the full list: groups and options are matched by `id`, else by name, and keep their ids, so open carts stay valid |
@@ -270,6 +378,37 @@ All admin/staff routes need `X-Admin-Api-Key`. Interactive docs at `/docs`.
 
 Order states: `placed → confirmed → (preparing) → ready → completed`, plus `rejected` and
 `cancelled`. Customers can cancel (through the AI) only before preparing starts.
+
+## Access control
+
+Two kinds of caller:
+
+- **The platform operator** sends `X-Admin-Api-Key: $ADMIN_API_KEY`. It reaches every
+  tenant and is the only one that creates tenants and restaurants and connects WhatsApp
+  senders, because those steps bind provider credentials to a tenant.
+- **A tenant API key** is sent as `Authorization: Bearer pgr_...`. It belongs to one tenant,
+  has one role, and can be limited to one restaurant (a kitchen tablet, for example).
+
+| Role | Can do |
+| --- | --- |
+| `staff` | Read the restaurant and menu, "86" an item, work orders, read and answer conversations, claim and report print jobs. |
+| `manager` | Everything `staff` can, plus the menu, hours, pause, restaurant settings, print stations, and seeing the connected numbers. |
+| `owner` | Everything `manager` can, plus the tenant's API keys (not with a key limited to one restaurant). |
+
+```bash
+# The operator creates a tenant's first owner key. The token is shown once; only a hash is stored.
+curl -X POST http://localhost:8000/v1/tenants/$TENANT_ID/api-keys -H "X-Admin-Api-Key: $ADMIN_API_KEY" \
+  -H "Content-Type: application/json" -d '{"name": "Owner", "role": "owner"}'
+# The owner creates a key for the kitchen tablet of one restaurant.
+curl -X POST http://localhost:8000/v1/tenants/$TENANT_ID/api-keys -H "Authorization: Bearer $OWNER_KEY" \
+  -H "Content-Type: application/json" -d '{"name": "Kitchen tablet", "role": "staff", "restaurant_id": "'$RID'"}'
+```
+
+A restaurant of another tenant answers 404, exactly like one that does not exist; a missing
+permission answers 403. Keys can expire (`expires_at`) and be revoked, and stop working when
+their tenant is suspended. The `api_key` table is under row-level security: a key names its
+tenant, so it is looked up inside that tenant and cannot match another tenant's row. Each
+route's permission is set in `app/api/deps.py`; the role table is in `app/services/access.py`.
 
 ## Receipt printing
 
@@ -316,6 +455,6 @@ its connection right after printing), but it does not go missing. Reprints carry
 
 Per the architecture doc's MVP cut: SQS FIFO and a separate worker service (the queue is
 in-process behind an `InboundQueue` interface), EventBridge (the outbox relay calls the
-notification service directly), Redis, Cognito auth (shared admin key for now), the kitchen
+notification service directly), Redis, sign-in for people (API keys with roles for now), the kitchen
 dashboard UI and WebSocket stream, rolling conversation summaries, payments, delivery, and
 the 100-conversation eval suite. Each has a clear seam in the code.

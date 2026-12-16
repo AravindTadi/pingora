@@ -27,6 +27,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
+from app.channels.types import SenderAccount
 from app.models.base import Base, TenantMixin, TimestampMixin, UUIDPrimaryKeyMixin
 
 if TYPE_CHECKING:
@@ -121,11 +122,35 @@ class ChannelType(StrEnum):
     WHATSAPP = "whatsapp"
 
 
+class ChannelAccountStatus(StrEnum):
+    ACTIVE = "active"
+    # Provisioning has started (subaccount created) but the sender is not registered yet.
+    PENDING = "pending"
+    DISABLED = "disabled"
+
+
 class ChannelAccount(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
-    """A connected messaging number. Routes inbound messages to a restaurant."""
+    """A connected messaging number. Routes inbound messages to a restaurant.
+
+    A row with ``provider_account_sid`` belongs to a Twilio subaccount: its webhooks are
+    verified with, and its messages are sent with, that subaccount's own credentials
+    (``credentials_secret_arn``). A row without it is on the platform's own Twilio account
+    from the environment, which is how the Twilio Sandbox is connected.
+    """
 
     __tablename__ = "channel_account"
-    __table_args__ = (UniqueConstraint("channel", "external_id"),)
+    __table_args__ = (
+        UniqueConstraint("channel", "external_id"),
+        CheckConstraint(
+            "provider_account_sid IS NULL OR provider_account_sid ~ '^AC[0-9a-fA-F]{32}$'",
+            name="provider_account_sid_format",
+        ),
+        # A subaccount is never used with the platform's credentials.
+        CheckConstraint(
+            "provider_account_sid IS NULL OR credentials_secret_arn IS NOT NULL",
+            name="subaccount_has_credentials",
+        ),
+    )
 
     restaurant_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("restaurant.id", ondelete="CASCADE"), index=True, nullable=False
@@ -135,6 +160,21 @@ class ChannelAccount(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
     # phone_number_id Meta sends in every webhook. It is how a webhook finds its restaurant.
     external_id: Mapped[str] = mapped_column(String(64), nullable=False)
     display_phone: Mapped[str | None] = mapped_column(String(32))
-    # Per-tenant access tokens live in Secrets Manager; MVP falls back to the global token.
+    # The Twilio (sub)account that owns this sender: "AC" + 32 hex characters. A webhook is
+    # routed here only when its AccountSid equals this value. One subaccount belongs to
+    # exactly one tenant (a database trigger refuses anything else).
+    provider_account_sid: Mapped[str | None] = mapped_column(String(34), index=True)
+    # A reference to this account's credentials in the secret store (an AWS Secrets Manager
+    # ARN), never the credentials themselves.
     credentials_secret_arn: Mapped[str | None] = mapped_column(String(2048))
-    status: Mapped[str] = mapped_column(String(20), default="active", nullable=False)
+    # What onboarding learned from the provider: {"sender_sid", "sender_status", "waba_id"}.
+    provider_metadata: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict, server_default="{}", nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default=ChannelAccountStatus.ACTIVE, nullable=False)
+
+    def sender_account(self) -> SenderAccount:
+        """What a channel adapter needs to send from, or verify a webhook for, this number."""
+        return SenderAccount(
+            external_id=self.external_id,
+            provider_account_id=self.provider_account_sid,
+            credentials_ref=self.credentials_secret_arn,
+        )
