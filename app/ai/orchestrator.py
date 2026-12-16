@@ -32,7 +32,7 @@ from app.ai.tools import (
 from app.channels.types import Button, OutboundMessage
 from app.config import Settings
 from app.logging_config import get_logger
-from app.models import Conversation, Customer, Restaurant
+from app.models import Conversation, Customer, OrderStatus, Restaurant
 from app.services import cart as cart_service
 from app.services import catalog, conversations, orders
 from app.services.hours import format_time, local_now
@@ -46,6 +46,8 @@ PRICE_FALLBACK_REPLY = (
 )
 REFUSAL_REPLY = "Sorry, I can't help with that here. I can help you with our menu and your order."
 MODERATION_REPLY = "Sorry, I can't respond to that. I'm happy to help with our menu or your order."
+EMPTY_REPLY = "Sorry, could you say that again?"
+HANDOFF_REPLY = "A team member will reply to you here."
 
 
 _MARKERS = re.compile(r"\s*\[(?:button|list):[^\]]*\]")
@@ -73,6 +75,13 @@ class TurnResult:
     input_tokens: int = 0
     output_tokens: int = 0
     notes: list[str] = field(default_factory=list)
+
+    @property
+    def summary_fingerprint(self) -> str | None:
+        """Set when ``outbound`` carries the order summary. The caller passes it to
+        ``conversations.mark_summary_sent`` once the message has been sent."""
+        quote = self.effects.review_quote
+        return quote.fingerprint() if quote is not None and self.effects.placed_order is None else None
 
 
 class Orchestrator:
@@ -136,13 +145,13 @@ class Orchestrator:
         try:
             final = await self._loop(session, conversation, system, messages, ctx, result, model)
         except LLMUnavailable:
-            result.outbound = OutboundMessage(text=with_phone(FALLBACK_REPLY, restaurant))
             result.notes.append("llm_unavailable")
+            result.outbound = await self._reply_without_model(ctx, with_phone(FALLBACK_REPLY, restaurant))
             return result
 
         if final.stop_reason == "refusal":
             result.notes.append("refusal")
-            result.outbound = OutboundMessage(text=REFUSAL_REPLY)
+            result.outbound = await self._reply_without_model(ctx, REFUSAL_REPLY)
             return result
 
         reply = final.text
@@ -173,14 +182,42 @@ class Orchestrator:
             messages.append(correction)
             try:
                 retry = await self._call(session, conversation, system, messages, result, model, allow_tools=False)
-                reply = retry.text
             except LLMUnavailable:
-                reply = PRICE_FALLBACK_REPLY
-            if guardrails.ungrounded_amounts(reply, allowed):
-                reply = PRICE_FALLBACK_REPLY
+                retry = None
+            if retry is None or guardrails.ungrounded_amounts(retry.text, allowed):
+                result.outbound = await self._reply_without_model(ctx, PRICE_FALLBACK_REPLY)
+                return result
+            reply = retry.text
 
+        if not reply:
+            result.outbound = await self._reply_without_model(ctx, EMPTY_REPLY)
+            return result
         result.outbound = self._render(restaurant, reply, ctx.effects)
         return result
+
+    async def _reply_without_model(self, ctx: ToolContext, fallback: str) -> OutboundMessage:
+        """The reply when the model gave none we can send.
+
+        Tools may already have changed the order by then, and those changes are kept, so
+        the engine reports them itself. ``fallback`` is sent only when nothing changed.
+        """
+        await auto_review(ctx)
+        effects = ctx.effects
+        notes = []
+        if effects.cancelled_order is not None:
+            number = effects.cancelled_order.order_number
+            notes.append(CUSTOMER_STATUS_TEXT[OrderStatus.CANCELLED].format(number=number, reason=""))
+        if effects.handoff_reason:
+            notes.append(HANDOFF_REPLY)
+        # _render adds the status of a placed order, and the summary with its buttons.
+        if not notes and effects.placed_order is None and effects.review_quote is None:
+            if not effects.cart_changed:
+                return OutboundMessage(text=fallback)
+            quote = await ctx.quote()
+            lines = "; ".join(line.describe() for line in quote.lines)
+            cart_now = f"Your cart now has: {lines}." if lines else "Your cart is empty."
+            notes.append(f"{cart_now} What would you like to do next?")
+        return self._render(ctx.restaurant, "\n\n".join(notes), effects)
 
     async def _call(
         self,
@@ -254,4 +291,4 @@ class Orchestrator:
                 text=text,
                 buttons=[Button(CONFIRM_BUTTON_ID, "Confirm order"), Button(EDIT_BUTTON_ID, "Edit order")],
             )
-        return OutboundMessage(text=reply or "Sorry, could you say that again?")
+        return OutboundMessage(text=reply or EMPTY_REPLY)

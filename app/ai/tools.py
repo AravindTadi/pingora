@@ -22,6 +22,7 @@ from app.models import Actor, Cart, Conversation, Customer, Order, OrderStatus, 
 from app.services import cart as cart_service
 from app.services import catalog, hours, orders
 from app.services.cart import CartQuote
+from app.services.conversations import PENDING_AT_KEY, PENDING_KEY
 from app.services.errors import ConfirmationRequired, DomainError
 from app.services.money import format_money
 from app.services.order_state import CUSTOMER_CANCELLABLE
@@ -30,8 +31,6 @@ log = get_logger(__name__)
 
 CONFIRM_BUTTON_ID = "confirm_order"
 EDIT_BUTTON_ID = "edit_order"
-PENDING_KEY = "pending_confirmation"
-PENDING_AT_KEY = "pending_confirmation_at"
 
 # A typed confirmation must be nothing but a yes: "yes please" confirms, "yes but no fries"
 # does not, so a change request can never ride along with a confirmation. "Confirm order" is
@@ -289,7 +288,7 @@ async def _remove_from_cart(ctx: ToolContext, args: RemoveFromCartArgs) -> dict[
 async def _clear_cart(ctx: ToolContext, _: NoArgs) -> dict[str, Any]:
     cart_service.clear(await ctx.cart())
     ctx.clear_pending_confirmation()
-    ctx.effects.review_quote = None
+    ctx.cart_changed()
     return {"status": "cart_cleared", "note": "Nothing was ordered. The customer can start again any time."}
 
 
@@ -322,11 +321,13 @@ async def _review_order(ctx: ToolContext, _: NoArgs) -> dict[str, Any]:
         return {"error": "NOT_READY", "missing": missing, "issues": quote.issues}
     if not hours.can_take_orders(ctx.restaurant, ctx.now):
         return {"error": "RESTAURANT_CLOSED", "message": "We're not taking orders right now."}
-    ctx.conversation.state = {
-        **ctx.conversation.state,
-        PENDING_KEY: quote.fingerprint(),
-        PENDING_AT_KEY: ctx.clock().isoformat(),
-    }
+    # The summary can be confirmed only once it has been sent (mark_summary_sent). One
+    # that shows exactly what the customer was already sent stays confirmable.
+    fingerprint = quote.fingerprint()
+    state = dict(ctx.conversation.state or {})
+    if state.get(PENDING_KEY) != fingerprint:
+        state.pop(PENDING_AT_KEY, None)
+    ctx.conversation.state = {**state, PENDING_KEY: fingerprint}
     ctx.effects.review_quote = quote
     return {
         "status": "summary_will_be_shown_with_confirm_buttons",
@@ -354,9 +355,9 @@ async def _place_order(ctx: ToolContext, _: NoArgs) -> dict[str, Any]:
     state = ctx.conversation.state or {}
     pending = state.get(PENDING_KEY)
     shown_at = state.get(PENDING_AT_KEY)
-    if not pending or pending != quote.fingerprint():
+    if not shown_at or pending != quote.fingerprint():
         problem = "The customer has not been shown this exact order."
-    elif shown_at and ctx.clock() - datetime.fromisoformat(shown_at) > timedelta(minutes=ctx.confirmation_ttl_minutes):
+    elif ctx.clock() - datetime.fromisoformat(shown_at) > timedelta(minutes=ctx.confirmation_ttl_minutes):
         problem = "The summary was shown too long ago."
     elif not ctx.customer_confirmed():
         problem = "The customer's latest message is not a plain confirmation."
