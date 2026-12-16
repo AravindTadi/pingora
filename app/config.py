@@ -31,8 +31,17 @@ class Settings(BaseSettings):
     database_pool_size: int = 10
 
     # --- Admin API -----------------------------------------------------------
-    # MVP auth for the restaurant admin/staff API. Replace with Cognito JWTs later.
+    # The platform operator's key (X-Admin-Api-Key): every tenant, plus tenant creation
+    # and WhatsApp onboarding. Restaurants use their own per-tenant API keys with a role
+    # (Authorization: Bearer ...), created through /v1/tenants/{tenant_id}/api-keys.
     admin_api_key: SecretStr = SecretStr("change-me")
+
+    # --- Secret store (per-restaurant provider credentials) --------------------
+    # channel_account.credentials_secret_arn holds an AWS Secrets Manager ARN. Outside
+    # production it may also be "env:NAME", read from the environment variable NAME, so a
+    # subaccount can be tried locally without AWS. Credentials never live in the database.
+    secrets_name_prefix: str = "pingora"  # new secrets are named <prefix>/tenants/<id>/twilio
+    credentials_cache_seconds: float = 300.0
 
     # --- AWS Bedrock (Amazon Nova via Converse, or Claude via the Messages API) ---
     aws_region: str = "us-east-1"
@@ -69,7 +78,11 @@ class Settings(BaseSettings):
     whatsapp_send_enabled: bool = True  # set false to log outbound messages instead of sending
 
     # --- Twilio Programmable Messaging ---------------------------------------
+    # The account below is Pingora's own (parent) Twilio account. It serves the Sandbox
+    # and every channel account without a subaccount, and it creates the subaccounts.
+    # A restaurant's subaccount credentials are never set here: see the secret store.
     twilio_api_base_url: str = "https://api.twilio.com"
+    twilio_messaging_api_base_url: str = "https://messaging.twilio.com"  # WhatsApp Senders API
     twilio_account_sid: str = ""  # "AC" + 32 hex characters, from the Twilio Console
     twilio_auth_token: SecretStr = SecretStr("")
     twilio_verify_signature: bool = True  # never turn off outside local experiments

@@ -72,15 +72,24 @@ class NotificationService:
         self, session: AsyncSession, restaurant: Restaurant, conversation: Conversation | None
     ) -> ChannelAccount | None:
         if conversation and conversation.channel_account_id:
+            # channel_account is outside row-level security: check the tenant explicitly.
             account = await session.scalar(
-                select(ChannelAccount).where(ChannelAccount.id == conversation.channel_account_id)
+                select(ChannelAccount).where(
+                    ChannelAccount.tenant_id == restaurant.tenant_id,
+                    ChannelAccount.id == conversation.channel_account_id,
+                )
             )
             if account:
                 return account
         return await session.scalar(
-            select(ChannelAccount).where(
-                ChannelAccount.restaurant_id == restaurant.id, ChannelAccount.status == "active"
+            select(ChannelAccount)
+            .where(
+                ChannelAccount.tenant_id == restaurant.tenant_id,
+                ChannelAccount.restaurant_id == restaurant.id,
+                ChannelAccount.status == "active",
             )
+            .order_by(ChannelAccount.created_at)
+            .limit(1)
         )
 
     async def _notify_customer(
@@ -105,7 +114,7 @@ class NotificationService:
         )
         if in_window:
             result = await self._wa.send(
-                account_external_id=account.external_id, recipient_id=recipient, message=OutboundMessage(text=text)
+                account=account.sender_account(), recipient_id=recipient, message=OutboundMessage(text=text)
             )
         else:
             # Outside the 24-hour window WhatsApp only allows pre-approved templates.
@@ -115,7 +124,7 @@ class NotificationService:
                 log.warning("notify.outside_window_no_template", order=order.order_number, status=status.value)
                 return
             result = await self._wa.send_template(
-                account_external_id=account.external_id,
+                account=account.sender_account(),
                 recipient_id=recipient,
                 template_name=template,
                 language=templates.get("language", "en_US"),
@@ -145,7 +154,7 @@ class NotificationService:
             lines = [f"Order #{order.order_number} was cancelled by the customer."]
         for number in numbers:
             await self._wa.send(
-                account_external_id=account.external_id,
+                account=account.sender_account(),
                 recipient_id=number.lstrip("+"),
                 message=OutboundMessage(text="\n".join(lines)),
             )

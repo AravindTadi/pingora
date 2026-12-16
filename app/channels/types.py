@@ -44,6 +44,21 @@ class ParsedWebhook:
 
 
 @dataclass(frozen=True)
+class SenderAccount:
+    """The business number a message is sent from, and whose credentials send it.
+
+    ``provider_account_id`` is the Twilio subaccount SID that owns the number and
+    ``credentials_ref`` points at that subaccount's credentials in the secret store.
+    Both are None for a number on the platform's own provider account (the Twilio
+    Sandbox, or the single Meta access token).
+    """
+
+    external_id: str
+    provider_account_id: str | None = None
+    credentials_ref: str | None = None
+
+
+@dataclass(frozen=True)
 class Button:
     id: str
     title: str  # WhatsApp limit: 20 characters
@@ -63,13 +78,16 @@ class SendResult:
 
 
 class ChannelSender(Protocol):
-    async def send(self, *, account_external_id: str, recipient_id: str, message: OutboundMessage) -> SendResult: ...
+    """Sends on behalf of one restaurant's number. ``account`` is required on every call
+    so no message can go out with another tenant's (or the platform's) credentials by default."""
+
+    async def send(self, *, account: SenderAccount, recipient_id: str, message: OutboundMessage) -> SendResult: ...
 
     async def send_template(
-        self, *, account_external_id: str, recipient_id: str, template_name: str, language: str, params: list[str]
+        self, *, account: SenderAccount, recipient_id: str, template_name: str, language: str, params: list[str]
     ) -> SendResult: ...
 
-    async def mark_read(self, *, account_external_id: str, channel_message_id: str) -> None: ...
+    async def mark_read(self, *, account: SenderAccount, channel_message_id: str) -> None: ...
 
 
 @dataclass(frozen=True)

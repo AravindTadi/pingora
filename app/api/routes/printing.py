@@ -7,7 +7,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Query, Response, status
 
-from app.api.deps import RestaurantDep, SessionDep
+from app.api.deps import PrintingManage, PrintingOperate, PrintingRead, SessionDep
 from app.models import PrintJob, PrintStation
 from app.schemas.printing import (
     ClaimRequest,
@@ -38,20 +38,20 @@ def _job_out(job: PrintJob, receipt: dict[str, Any] | None = None) -> PrintJobOu
 
 
 @router.get("/print-stations", response_model=list[PrintStationOut])
-async def list_print_stations(restaurant: RestaurantDep, session: SessionDep) -> list[PrintStation]:
+async def list_print_stations(restaurant: PrintingRead, session: SessionDep) -> list[PrintStation]:
     return await printing.list_stations(session, restaurant)
 
 
 @router.post("/print-stations", response_model=PrintStationOut, status_code=201)
 async def create_print_station(
-    body: PrintStationCreate, restaurant: RestaurantDep, session: SessionDep
+    body: PrintStationCreate, restaurant: PrintingManage, session: SessionDep
 ) -> PrintStation:
     return await printing.create_station(session, restaurant, name=body.name, paper_width_mm=body.paper_width_mm)
 
 
 @router.patch("/print-stations/{station_id}", response_model=PrintStationOut)
 async def update_print_station(
-    station_id: uuid.UUID, body: PrintStationUpdate, restaurant: RestaurantDep, session: SessionDep
+    station_id: uuid.UUID, body: PrintStationUpdate, restaurant: PrintingManage, session: SessionDep
 ) -> PrintStation:
     try:
         station = await printing.get_station(session, restaurant, station_id)
@@ -61,7 +61,7 @@ async def update_print_station(
 
 
 @router.delete("/print-stations/{station_id}", status_code=204)
-async def delete_print_station(station_id: uuid.UUID, restaurant: RestaurantDep, session: SessionDep) -> Response:
+async def delete_print_station(station_id: uuid.UUID, restaurant: PrintingManage, session: SessionDep) -> Response:
     try:
         station = await printing.get_station(session, restaurant, station_id)
     except DomainError as exc:
@@ -72,7 +72,7 @@ async def delete_print_station(station_id: uuid.UUID, restaurant: RestaurantDep,
 
 @router.post("/print-stations/{station_id}/claim", response_model=list[PrintJobOut])
 async def claim_print_jobs(
-    station_id: uuid.UUID, restaurant: RestaurantDep, session: SessionDep, body: ClaimRequest | None = None
+    station_id: uuid.UUID, restaurant: PrintingOperate, session: SessionDep, body: ClaimRequest | None = None
 ) -> list[PrintJobOut]:
     """The tablet polls this. Each job comes with its receipt and must be answered with a result."""
     try:
@@ -84,7 +84,7 @@ async def claim_print_jobs(
 
 @router.post("/print-jobs/{job_id}/result", response_model=PrintJobOut)
 async def report_print_result(
-    job_id: uuid.UUID, body: PrintResult, restaurant: RestaurantDep, session: SessionDep
+    job_id: uuid.UUID, body: PrintResult, restaurant: PrintingOperate, session: SessionDep
 ) -> PrintJobOut:
     try:
         job = await printing.report_result(
@@ -97,7 +97,7 @@ async def report_print_result(
 
 @router.get("/print-jobs", response_model=list[PrintJobOut])
 async def list_print_jobs(
-    restaurant: RestaurantDep,
+    restaurant: PrintingRead,
     session: SessionDep,
     order_id: uuid.UUID | None = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
@@ -107,7 +107,7 @@ async def list_print_jobs(
 
 @router.post("/orders/{order_id}/print", response_model=list[PrintJobOut], status_code=201)
 async def reprint_order(
-    order_id: uuid.UUID, restaurant: RestaurantDep, session: SessionDep, body: ReprintRequest | None = None
+    order_id: uuid.UUID, restaurant: PrintingOperate, session: SessionDep, body: ReprintRequest | None = None
 ) -> list[PrintJobOut]:
     try:
         jobs = await printing.reprint(session, restaurant, order_id, station_id=body.station_id if body else None)
@@ -117,7 +117,7 @@ async def reprint_order(
 
 
 @router.get("/orders/{order_id}/receipt", response_model=ReceiptOut)
-async def order_receipt(order_id: uuid.UUID, restaurant: RestaurantDep, session: SessionDep) -> dict[str, Any]:
+async def order_receipt(order_id: uuid.UUID, restaurant: PrintingRead, session: SessionDep) -> dict[str, Any]:
     try:
         return await printing.receipt_for_order(session, restaurant, order_id)
     except DomainError as exc:

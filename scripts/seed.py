@@ -575,6 +575,7 @@ async def seed(reset: bool = False) -> None:
                 "menu",
                 "operating_hours",
                 "channel_account",
+                "api_key",
                 "restaurant",
             )
             for table in tables:

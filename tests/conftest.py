@@ -17,6 +17,7 @@ import subprocess
 import sys
 import uuid
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -63,9 +64,10 @@ os.environ.update(
 import httpx  # noqa: E402
 
 from app.ai.fake_llm import ScriptedLLM  # noqa: E402
-from app.channels.types import OutboundMessage, SendResult  # noqa: E402
+from app.channels.types import OutboundMessage, SenderAccount, SendResult  # noqa: E402
 from app.config import get_settings  # noqa: E402
 from app.db import session as db  # noqa: E402
+from app.integrations.secrets import SecretStoreError  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.models import Conversation, Customer, Restaurant  # noqa: E402
 from app.services import catalog, conversations  # noqa: E402
@@ -148,19 +150,21 @@ class RecordingSender:
     def __init__(self) -> None:
         self.sent: list[tuple[str, OutboundMessage]] = []
         self.senders: list[str] = []
+        self.accounts: list[SenderAccount] = []
         self.read: list[str] = []
 
-    async def send(self, *, account_external_id: str, recipient_id: str, message: OutboundMessage) -> SendResult:
+    async def send(self, *, account: SenderAccount, recipient_id: str, message: OutboundMessage) -> SendResult:
         self.sent.append((recipient_id, message))
-        self.senders.append(account_external_id)
+        self.senders.append(account.external_id)
+        self.accounts.append(account)
         return SendResult(channel_message_id=f"SMout{uuid.uuid4().hex}", ok=True)
 
     async def send_template(
-        self, *, account_external_id: str, recipient_id: str, template_name: str, language: str, params: list[str]
+        self, *, account: SenderAccount, recipient_id: str, template_name: str, language: str, params: list[str]
     ) -> SendResult:
         return SendResult(channel_message_id=f"SMout{uuid.uuid4().hex}", ok=True)
 
-    async def mark_read(self, *, account_external_id: str, channel_message_id: str) -> None:
+    async def mark_read(self, *, account: SenderAccount, channel_message_id: str) -> None:
         self.read.append(channel_message_id)
 
 
@@ -173,3 +177,119 @@ async def harness(engine_ready: None) -> AsyncIterator[tuple[httpx.AsyncClient, 
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             yield client, llm, sender, app
+
+
+# --- Tenants on their own Twilio subaccount ------------------------------------------------------
+
+ADMIN_HEADERS = {"X-Admin-Api-Key": "test-admin-key"}
+
+
+class InMemorySecretStore:
+    """Stands in for AWS Secrets Manager: references look like ARNs, values stay in memory."""
+
+    def __init__(self) -> None:
+        self.values: dict[str, dict[str, str]] = {}
+        self.reads: list[str] = []
+        self.fail_writes = False
+
+    @staticmethod
+    def ref(name: str) -> str:
+        return f"arn:aws:secretsmanager:us-east-1:000000000000:secret:{name}"
+
+    async def get(self, ref: str) -> dict[str, str]:
+        self.reads.append(ref)
+        if ref not in self.values:
+            raise SecretStoreError(f"Could not read secret {ref}: ResourceNotFoundException")
+        return dict(self.values[ref])
+
+    async def put(self, name: str, value: dict[str, str]) -> str:
+        if self.fail_writes:
+            raise SecretStoreError(f"Could not store secret {name}: AccessDeniedException")
+        self.values[self.ref(name)] = dict(value)
+        return self.ref(name)
+
+
+@dataclass
+class SubaccountTenant:
+    """A tenant with one restaurant whose WhatsApp sender is on its own Twilio subaccount."""
+
+    tenant_id: str
+    restaurant_id: str
+    channel_id: str
+    account_sid: str
+    auth_token: str
+    number: str  # the sender's digits
+    secret_ref: str
+
+    @property
+    def address(self) -> str:
+        return f"whatsapp:+{self.number}"
+
+
+def new_account_sid() -> str:
+    return "AC" + uuid.uuid4().hex
+
+
+def new_number(prefix: str = "1737") -> str:
+    return prefix + str(uuid.uuid4().int)[:7]
+
+
+async def create_tenant(client: httpx.AsyncClient, name: str) -> tuple[str, str]:
+    """Create a tenant and one restaurant through the platform API: (tenant_id, restaurant_id)."""
+    tenant = await client.post("/v1/admin/tenants", headers=ADMIN_HEADERS, json={"name": name})
+    assert tenant.status_code == 201, tenant.text
+    restaurant = await client.post(
+        "/v1/restaurants",
+        headers=ADMIN_HEADERS,
+        json={"tenant_id": tenant.json()["id"], "name": name, "slug": f"t-{uuid.uuid4().hex[:12]}"},
+    )
+    assert restaurant.status_code == 201, restaurant.text
+    return tenant.json()["id"], restaurant.json()["id"]
+
+
+async def create_subaccount_tenant(
+    client: httpx.AsyncClient, secrets: InMemorySecretStore, name: str
+) -> SubaccountTenant:
+    """A tenant connected the way an operator does it by hand: credentials into the secret
+    store first, then the sender through the admin API."""
+    tenant_id, restaurant_id = await create_tenant(client, name)
+    account_sid, auth_token, number = new_account_sid(), f"token-{uuid.uuid4().hex}", new_number()
+    secret_ref = await secrets.put(
+        f"pingora/tenants/{tenant_id}/twilio", {"account_sid": account_sid, "auth_token": auth_token}
+    )
+    channel = await client.post(
+        f"/v1/restaurants/{restaurant_id}/channels",
+        headers=ADMIN_HEADERS,
+        json={"external_id": f"+{number}", "provider_account_sid": account_sid, "credentials_secret_arn": secret_ref},
+    )
+    assert channel.status_code == 201, channel.text
+    assert channel.json()["provider_account_sid"] == account_sid
+    return SubaccountTenant(
+        tenant_id=tenant_id,
+        restaurant_id=restaurant_id,
+        channel_id=channel.json()["id"],
+        account_sid=account_sid,
+        auth_token=auth_token,
+        number=number,
+        secret_ref=secret_ref,
+    )
+
+
+@dataclass
+class MultiTenantHarness:
+    client: httpx.AsyncClient
+    llm: ScriptedLLM
+    sender: RecordingSender
+    app: object
+    secrets: InMemorySecretStore
+
+
+@pytest_asyncio.fixture
+async def tenants(engine_ready: None) -> AsyncIterator[MultiTenantHarness]:
+    """The app with an in-memory secret store, for tests that connect subaccounts."""
+    llm, sender, secrets = ScriptedLLM(), RecordingSender(), InMemorySecretStore()
+    app = create_app(llm=llm, sender=sender, secret_store=secrets)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            yield MultiTenantHarness(client, llm, sender, app, secrets)

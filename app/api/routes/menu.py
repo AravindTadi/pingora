@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 
-from app.api.deps import RestaurantDep, SessionDep
+from app.api.deps import MenuAvailability, MenuRead, MenuWrite, SessionDep
 from app.models import Menu, MenuCategory, MenuItem, MenuItemOption, MenuItemOptionGroup, Restaurant
 from app.schemas.restaurant import (
     AvailabilityUpdate,
@@ -194,7 +194,7 @@ async def _refuse_if_items_remain(session: SessionDep, category_ids: list[uuid.U
 
 
 @router.get("/menu", response_model=list[MenuOut])
-async def get_full_menu(restaurant: RestaurantDep, session: SessionDep) -> list[Menu]:
+async def get_full_menu(restaurant: MenuRead, session: SessionDep) -> list[Menu]:
     return await catalog.get_menu_tree(session, restaurant, active_only=False)
 
 
@@ -202,7 +202,7 @@ async def get_full_menu(restaurant: RestaurantDep, session: SessionDep) -> list[
 
 
 @router.post("/menus", response_model=MenuOut, status_code=status.HTTP_201_CREATED)
-async def create_menu(body: MenuCreate, restaurant: RestaurantDep, session: SessionDep) -> Menu:
+async def create_menu(body: MenuCreate, restaurant: MenuWrite, session: SessionDep) -> Menu:
     menu = Menu(tenant_id=restaurant.tenant_id, restaurant_id=restaurant.id, categories=[], **body.model_dump())
     session.add(menu)
     await session.flush()
@@ -210,7 +210,7 @@ async def create_menu(body: MenuCreate, restaurant: RestaurantDep, session: Sess
 
 
 @router.patch("/menus/{menu_id}", response_model=MenuOut)
-async def update_menu(menu_id: uuid.UUID, body: MenuUpdate, restaurant: RestaurantDep, session: SessionDep) -> Menu:
+async def update_menu(menu_id: uuid.UUID, body: MenuUpdate, restaurant: MenuWrite, session: SessionDep) -> Menu:
     menu = await _menu(session, restaurant, menu_id)
     for key, value in body.model_dump(exclude_unset=True).items():
         setattr(menu, key, value)
@@ -220,7 +220,7 @@ async def update_menu(menu_id: uuid.UUID, body: MenuUpdate, restaurant: Restaura
 
 
 @router.delete("/menus/{menu_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_menu(menu_id: uuid.UUID, restaurant: RestaurantDep, session: SessionDep) -> Response:
+async def delete_menu(menu_id: uuid.UUID, restaurant: MenuWrite, session: SessionDep) -> Response:
     menu = await _menu(session, restaurant, menu_id)
     # Lock the menu first: a category being added to it right now then waits for this delete
     # (its foreign-key check needs the menu row) instead of slipping in after the item check.
@@ -238,7 +238,7 @@ async def delete_menu(menu_id: uuid.UUID, restaurant: RestaurantDep, session: Se
 
 @router.post("/menus/{menu_id}/categories", response_model=CategoryOut, status_code=201)
 async def create_category(
-    menu_id: uuid.UUID, body: CategoryCreate, restaurant: RestaurantDep, session: SessionDep
+    menu_id: uuid.UUID, body: CategoryCreate, restaurant: MenuWrite, session: SessionDep
 ) -> MenuCategory:
     menu = await _menu(session, restaurant, menu_id)
     category = MenuCategory(tenant_id=restaurant.tenant_id, menu_id=menu.id, items=[], **body.model_dump())
@@ -249,7 +249,7 @@ async def create_category(
 
 @router.patch("/categories/{category_id}", response_model=CategoryOut)
 async def update_category(
-    category_id: uuid.UUID, body: CategoryUpdate, restaurant: RestaurantDep, session: SessionDep
+    category_id: uuid.UUID, body: CategoryUpdate, restaurant: MenuWrite, session: SessionDep
 ) -> MenuCategory:
     category = await _category(session, restaurant, category_id)
     for key, value in body.model_dump(exclude_unset=True).items():
@@ -259,7 +259,7 @@ async def update_category(
 
 
 @router.delete("/categories/{category_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_category(category_id: uuid.UUID, restaurant: RestaurantDep, session: SessionDep) -> Response:
+async def delete_category(category_id: uuid.UUID, restaurant: MenuWrite, session: SessionDep) -> Response:
     category = await _category(session, restaurant, category_id)
     await session.execute(select(MenuCategory.id).where(MenuCategory.id == category.id).with_for_update())
     await _refuse_if_items_remain(session, [category.id], what="category", code="CATEGORY_NOT_EMPTY")
@@ -271,12 +271,12 @@ async def delete_category(category_id: uuid.UUID, restaurant: RestaurantDep, ses
 
 
 @router.get("/items/{item_id}", response_model=ItemOut)
-async def get_item(item_id: uuid.UUID, restaurant: RestaurantDep, session: SessionDep) -> MenuItem:
+async def get_item(item_id: uuid.UUID, restaurant: MenuRead, session: SessionDep) -> MenuItem:
     return await _item(session, restaurant, item_id)
 
 
 @router.post("/items", response_model=ItemOut, status_code=status.HTTP_201_CREATED)
-async def create_item(body: ItemCreate, restaurant: RestaurantDep, session: SessionDep) -> MenuItem:
+async def create_item(body: ItemCreate, restaurant: MenuWrite, session: SessionDep) -> MenuItem:
     await _category(session, restaurant, body.category_id)
     data = body.model_dump(exclude={"option_groups"})
     item = MenuItem(tenant_id=restaurant.tenant_id, restaurant_id=restaurant.id, currency=restaurant.currency, **data)
@@ -290,7 +290,7 @@ async def create_item(body: ItemCreate, restaurant: RestaurantDep, session: Sess
 
 
 @router.patch("/items/{item_id}", response_model=ItemOut)
-async def update_item(item_id: uuid.UUID, body: ItemUpdate, restaurant: RestaurantDep, session: SessionDep) -> MenuItem:
+async def update_item(item_id: uuid.UUID, body: ItemUpdate, restaurant: MenuWrite, session: SessionDep) -> MenuItem:
     item = await _item(session, restaurant, item_id)
     data = body.model_dump(exclude_unset=True, exclude={"option_groups"})
     if "category_id" in data and data["category_id"] is not None:
@@ -305,7 +305,7 @@ async def update_item(item_id: uuid.UUID, body: ItemUpdate, restaurant: Restaura
 
 @router.patch("/items/{item_id}/availability", response_model=ItemOut)
 async def set_availability(
-    item_id: uuid.UUID, body: AvailabilityUpdate, restaurant: RestaurantDep, session: SessionDep
+    item_id: uuid.UUID, body: AvailabilityUpdate, restaurant: MenuAvailability, session: SessionDep
 ) -> MenuItem:
     """One-tap "86" an item (sold out) or bring it back."""
     item = await _item(session, restaurant, item_id)
@@ -315,7 +315,7 @@ async def set_availability(
 
 
 @router.delete("/items/{item_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def archive_item(item_id: uuid.UUID, restaurant: RestaurantDep, session: SessionDep) -> Response:
+async def archive_item(item_id: uuid.UUID, restaurant: MenuWrite, session: SessionDep) -> Response:
     """Archive rather than delete: past orders keep pointing at the item."""
     item = await _item(session, restaurant, item_id)
     item.is_archived = True

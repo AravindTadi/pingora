@@ -15,7 +15,7 @@ from pydantic import ValidationError
 from starlette.datastructures import ImmutableMultiDict
 from twilio.request_validator import RequestValidator
 
-from app.channels.types import Button, OutboundMessage
+from app.channels.types import Button, OutboundMessage, SenderAccount
 from app.config import Settings
 from app.integrations.twilio.addresses import sender_digits, to_whatsapp_address, whatsapp_digits
 from app.integrations.twilio.client import MAX_BODY, TwilioWhatsAppClient, split_text
@@ -32,6 +32,7 @@ ACCOUNT_SID = "AC" + "0123456789abcdef" * 2
 AUTH_TOKEN = "test-twilio-auth-token"
 URL = "https://pingora.test/v1/webhooks/twilio/whatsapp"
 CONTENT_SID = "HX0123456789abcdef0123456789abcdef"
+SANDBOX_ACCOUNT = SenderAccount("14155238886")  # a sender on the platform account
 
 
 def _settings(**overrides: object) -> Settings:
@@ -264,7 +265,7 @@ async def test_send_posts_a_form_to_the_messages_resource() -> None:
     twilio = _Twilio()
     client = _client(twilio, twilio_status_callback_url="https://pingora.test/v1/webhooks/twilio/status")
     result = await client.send(
-        account_external_id="14155238886",
+        account=SANDBOX_ACCOUNT,
         recipient_id="15125550100",
         message=OutboundMessage(text="Your order is ready!"),
     )
@@ -291,7 +292,7 @@ async def test_buttons_become_typed_reply_hints() -> None:
         text="1 x Classic Cheeseburger\nTotal: $15.69",
         buttons=[Button("confirm_order", "Confirm order"), Button("edit_order", "Edit order")],
     )
-    await _client(twilio).send(account_external_id="14155238886", recipient_id="15125550100", message=message)
+    await _client(twilio).send(account=SANDBOX_ACCOUNT, recipient_id="15125550100", message=message)
     (form,) = twilio.forms()
     assert form["Body"] == "1 x Classic Cheeseburger\nTotal: $15.69\n\nReply 'Confirm order' / Reply 'Edit order'"
     assert "StatusCallback" not in form  # no callback URL configured
@@ -301,7 +302,7 @@ async def test_long_message_is_sent_in_order_and_reports_the_last_sid() -> None:
     twilio = _Twilio()
     text = "\n".join(f"line {i:04d} " + "x" * 60 for i in range(60))
     result = await _client(twilio).send(
-        account_external_id="14155238886", recipient_id="15125550100", message=OutboundMessage(text=text)
+        account=SANDBOX_ACCOUNT, recipient_id="15125550100", message=OutboundMessage(text=text)
     )
     bodies = [form["Body"] for form in twilio.forms()]
     assert len(bodies) > 1 and all(len(body) <= MAX_BODY for body in bodies)
@@ -313,7 +314,7 @@ async def test_rejected_send_reports_twilios_error_code_and_stops() -> None:
     twilio = _Twilio(status=400, body={"code": 63016, "message": "Outside the allowed window", "status": 400})
     text = "\n".join("y" * 70 for _ in range(60))  # would be several messages
     result = await _client(twilio).send(
-        account_external_id="14155238886", recipient_id="15125550100", message=OutboundMessage(text=text)
+        account=SANDBOX_ACCOUNT, recipient_id="15125550100", message=OutboundMessage(text=text)
     )
     assert not result.ok and result.channel_message_id is None
     assert result.error == "HTTP 400 (Twilio error 63016)"
@@ -329,9 +330,7 @@ async def test_network_error_is_a_failed_send_without_retry() -> None:
         raise httpx.ReadTimeout("timed out", request=request)
 
     client = TwilioWhatsAppClient(_settings(), http=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
-    result = await client.send(
-        account_external_id="14155238886", recipient_id="15125550100", message=OutboundMessage(text="hi")
-    )
+    result = await client.send(account=SANDBOX_ACCOUNT, recipient_id="15125550100", message=OutboundMessage(text="hi"))
     assert not result.ok and calls == 1
 
 
@@ -340,9 +339,7 @@ async def test_non_json_error_body_is_handled() -> None:
         return httpx.Response(502, text="<html>Bad Gateway</html>")
 
     client = TwilioWhatsAppClient(_settings(), http=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
-    result = await client.send(
-        account_external_id="14155238886", recipient_id="15125550100", message=OutboundMessage(text="hi")
-    )
+    result = await client.send(account=SANDBOX_ACCOUNT, recipient_id="15125550100", message=OutboundMessage(text="hi"))
     assert not result.ok and result.error == "HTTP 502"
 
 
@@ -358,7 +355,7 @@ async def test_non_json_error_body_is_handled() -> None:
 async def test_nothing_is_sent_when_disabled_or_not_configured(overrides: dict[str, object]) -> None:
     twilio = _Twilio()
     result = await _client(twilio, **overrides).send(
-        account_external_id="14155238886", recipient_id="15125550100", message=OutboundMessage(text="hi")
+        account=SANDBOX_ACCOUNT, recipient_id="15125550100", message=OutboundMessage(text="hi")
     )
     assert twilio.requests == []
     assert result.channel_message_id is None
@@ -368,7 +365,7 @@ async def test_nothing_is_sent_when_disabled_or_not_configured(overrides: dict[s
 async def test_template_is_sent_by_content_sid_with_numbered_variables() -> None:
     twilio = _Twilio()
     result = await _client(twilio).send_template(
-        account_external_id="14155238886",
+        account=SANDBOX_ACCOUNT,
         recipient_id="15125550100",
         template_name=CONTENT_SID,
         language="en_US",
@@ -384,7 +381,7 @@ async def test_template_is_sent_by_content_sid_with_numbered_variables() -> None
 async def test_template_must_be_a_content_sid() -> None:
     twilio = _Twilio()
     result = await _client(twilio).send_template(
-        account_external_id="14155238886",
+        account=SANDBOX_ACCOUNT,
         recipient_id="15125550100",
         template_name="order_ready",
         language="en_US",
@@ -395,7 +392,7 @@ async def test_template_must_be_a_content_sid() -> None:
 
 async def test_mark_read_is_a_no_op() -> None:
     twilio = _Twilio()
-    await _client(twilio).mark_read(account_external_id="14155238886", channel_message_id="SM1")
+    await _client(twilio).mark_read(account=SANDBOX_ACCOUNT, channel_message_id="SM1")
     assert twilio.requests == []
 
 
