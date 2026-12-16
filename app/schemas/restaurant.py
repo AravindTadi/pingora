@@ -123,7 +123,7 @@ class ChannelAccountCreate(BaseModel):
     @classmethod
     def _digits_only(cls, value: str) -> str:
         """Store one spelling of the sender, the one webhooks are matched against."""
-        digits = "".join(ch for ch in value.strip().removeprefix("whatsapp:") if ch.isdigit())
+        digits = "".join(ch for ch in value.strip().removeprefix("whatsapp:") if ch in "0123456789")
         if not 5 <= len(digits) <= 32:
             raise ValueError("external_id must be a WhatsApp number or phone_number_id (5 to 32 digits)")
         return digits
@@ -167,6 +167,8 @@ class CategoryUpdate(BaseModel):
 
 
 class OptionIn(BaseModel):
+    # Set when editing an existing option, so it keeps its identity even if renamed.
+    id: uuid.UUID | None = None
     name: str = Field(..., max_length=100)
     price_delta_minor: int = 0
     is_default: bool = False
@@ -175,6 +177,7 @@ class OptionIn(BaseModel):
 
 
 class OptionGroupIn(BaseModel):
+    id: uuid.UUID | None = None
     name: str = Field(..., max_length=100)
     min_select: int = Field(0, ge=0)
     max_select: int = Field(1, ge=1)
@@ -208,7 +211,13 @@ class ItemUpdate(BaseModel):
     image_url: str | None = None
     is_available: bool | None = None
     sort_order: int | None = None
-    option_groups: list[OptionGroupIn] | None = Field(None, description="Replaces all option groups when given")
+    option_groups: list[OptionGroupIn] | None = Field(
+        None,
+        description=(
+            "The complete list of option groups. Groups and options are matched to the existing ones by id, "
+            "else by name, and updated in place; those missing from the list are removed."
+        ),
+    )
 
 
 class AvailabilityUpdate(BaseModel):

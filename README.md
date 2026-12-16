@@ -184,7 +184,8 @@ How the adapter behaves:
 
 - **Signatures.** Every request is checked with Twilio's own validator
   (`twilio.request_validator`) and must carry your Account SID. A failed check answers 403
-  and logs `twilio.signature_invalid` with the URL it validated against.
+  and logs `twilio.signature_invalid` with the URL it validated against. Until real
+  credentials replace the placeholders, every Twilio webhook is rejected and nothing is sent.
 - **Duplicates.** A message is stored once per `MessageSid`; a redelivered webhook is
   acknowledged and ignored.
 - **Replies.** Free-form text inside WhatsApp's 24-hour customer service window. A reply
@@ -196,7 +197,10 @@ How the adapter behaves:
   example `{"order_ready": "HXxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}`. The order number is passed as
   variable `{{1}}`. Without a mapping the update is skipped and logged.
 - **Delivery reports** update `message.delivery_status` and only ever move it forward
-  (`sent` → `delivered` → `read`), because Twilio does not guarantee their order.
+  (`sent` → `delivered` → `read`), because Twilio does not guarantee their order. A report
+  that arrives before the sent message is saved is dropped, so a status can lag one step.
+- **Senders without a phone number** (WhatsApp usernames) are acknowledged and skipped with a
+  `twilio.unsupported_address` warning: customers are keyed by phone number for now.
 
 Sandbox limits to expect: each tester must join, and rejoin after three days; the Sandbox
 sends at most one message every three seconds; custom templates are not available. Staff
@@ -247,8 +251,8 @@ All admin/staff routes need `X-Admin-Api-Key`. Interactive docs at `/docs`.
 | POST | `/v1/restaurants/{rid}/pause` | Pause ordering for N minutes |
 | GET / POST | `/v1/restaurants/{rid}/channels` | Connected WhatsApp numbers |
 | GET | `/v1/restaurants/{rid}/menu` | Full menu tree |
-| POST / PATCH / DELETE | `/v1/restaurants/{rid}/menus[/{id}]`, `/menus/{id}/categories`, `/categories/{id}` | Menus and categories |
-| POST / GET / PATCH / DELETE | `/v1/restaurants/{rid}/items[/{id}]` | Items with option groups (delete archives) |
+| POST / PATCH / DELETE | `/v1/restaurants/{rid}/menus[/{id}]`, `/menus/{id}/categories`, `/categories/{id}` | Menus and categories. DELETE answers 409 (`MENU_NOT_EMPTY` / `CATEGORY_NOT_EMPTY`) while any item, archived or not, is still inside: move the items out first |
+| POST / GET / PATCH / DELETE | `/v1/restaurants/{rid}/items[/{id}]` | Items with option groups (delete archives). PATCH with `option_groups` sends the full list: groups and options are matched by `id`, else by name, and keep their ids, so open carts stay valid |
 | PATCH | `/v1/restaurants/{rid}/items/{id}/availability` | "86" an item |
 | GET | `/v1/restaurants/{rid}/orders?status=placed&status=confirmed` | Kitchen board |
 | GET | `/v1/restaurants/{rid}/orders/{oid}` | Order detail with items and history |

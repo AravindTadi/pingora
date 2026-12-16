@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from typing import Any
 from urllib.parse import parse_qs
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from twilio.request_validator import RequestValidator
 
 from app.ai.fake_llm import ScriptedLLM, text_response, tool_call
@@ -99,6 +100,13 @@ async def _drain(app: Any) -> list[Any]:
     return jobs
 
 
+async def _disconnect(external_id: str) -> None:
+    """Remove a sender a test connected, so the sample restaurant keeps exactly one."""
+    async with get_sessionmaker()() as s:
+        await s.execute(delete(ChannelAccount).where(ChannelAccount.external_id == external_id))
+        await s.commit()
+
+
 async def _messages(job: Any) -> list[Message]:
     async with get_sessionmaker()() as s:
         await set_tenant(s, job.tenant_id)
@@ -141,6 +149,19 @@ async def test_signature_uses_the_request_url_when_no_public_url_is_configured(h
     assert direct.status_code == 200
     behind_proxy = await _post_signed(client, INBOUND_PATH, INBOUND_URL, fields)
     assert behind_proxy.status_code == 403  # the public URL must be configured to validate this
+
+
+async def test_placeholder_credentials_reject_every_webhook(harness) -> None:  # type: ignore[no-untyped-def]
+    """The example SID is public, so a request "signed" for it must not get in."""
+    client, _, _, app = harness
+    placeholder_sid = "ACxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    settings = get_settings().model_copy(update={"twilio_account_sid": placeholder_sid})
+    app.dependency_overrides[get_settings] = lambda: settings
+    fields = _inbound(_wa_id(), _sid(), "hi") | {"AccountSid": placeholder_sid}
+
+    response = await _post_signed(client, INBOUND_PATH, INBOUND_URL, fields)  # a valid signature for these settings
+    assert response.status_code == 403
+    assert app.state.inbound_queue._queue.qsize() == 0
 
 
 async def test_rejects_another_twilio_account(harness) -> None:  # type: ignore[no-untyped-def]
@@ -268,12 +289,15 @@ async def test_conversation_follows_the_number_the_customer_wrote_to(harness) ->
         conv.channel_account_id = old.id
         await s.commit()
 
-    llm.queue(text_response("Hi again!"))
-    response = await _post_signed(client, INBOUND_PATH, INBOUND_URL, _inbound(wa_id, _sid(), "hello"))
-    assert response.status_code == 200
-    (job,) = await _drain(app)
-    assert job.conversation_id == conv.id
-    assert sender.senders == ["14155238886"]
+    try:
+        llm.queue(text_response("Hi again!"))
+        response = await _post_signed(client, INBOUND_PATH, INBOUND_URL, _inbound(wa_id, _sid(), "hello"))
+        assert response.status_code == 200
+        (job,) = await _drain(app)
+        assert job.conversation_id == conv.id
+        assert sender.senders == ["14155238886"]
+    finally:
+        await _disconnect(old_number)
 
 
 # --- Twilio webhook: delivery reports -----------------------------------------------------------
@@ -312,8 +336,12 @@ async def test_status_callbacks_only_move_forward(harness) -> None:  # type: ign
     assert unknown.status_code == 200
     forged = await client.post(STATUS_PATH, data=_status(sent.channel_message_id, wa_id, "failed"))
     assert forged.status_code == 403
+    assert (await outbound()).delivery_status == "read"
+    # A report that names the customer's own message is not a delivery report for it.
     inbound = next(r for r in await _messages(job) if r.direction == "in")
-    assert inbound.delivery_status is None and (await outbound()).delivery_status == "read"
+    echoed = _status(inbound.channel_message_id, wa_id, "delivered")
+    assert (await _post_signed(client, STATUS_PATH, STATUS_URL, echoed)).status_code == 200
+    assert next(r for r in await _messages(job) if r.direction == "in").delivery_status is None
 
 
 async def test_failed_delivery_is_recorded(harness) -> None:  # type: ignore[no-untyped-def]
@@ -421,9 +449,12 @@ async def test_channel_sender_is_stored_as_digits(harness) -> None:  # type: ign
         f"/v1/restaurants/{rid}/channels", headers=ADMIN, json={"external_id": f"whatsapp:+{number}"}
     )
     assert created.status_code == 201, created.text
-    assert created.json()["external_id"] == number
-    again = await client.post(f"/v1/restaurants/{rid}/channels", headers=ADMIN, json={"external_id": f"+{number}"})
-    assert again.status_code == 409
+    try:
+        assert created.json()["external_id"] == number
+        again = await client.post(f"/v1/restaurants/{rid}/channels", headers=ADMIN, json={"external_id": f"+{number}"})
+        assert again.status_code == 409
+    finally:
+        await _disconnect(number)
     invalid = await client.post(f"/v1/restaurants/{rid}/channels", headers=ADMIN, json={"external_id": "not-a-number"})
     assert invalid.status_code == 422
 
@@ -538,3 +569,520 @@ async def test_order_transition_endpoint(harness) -> None:  # type: ignore[no-un
     )
     assert invalid.status_code == 409
     assert invalid.json()["detail"]["error"] == "INVALID_TRANSITION"
+
+
+# --- Menu editing: option groups, categories, deletes ---------------------------------------
+
+
+async def _create_item(client: httpx.AsyncClient, rid: uuid.UUID, category_id: str | None = None) -> dict:
+    """A committed item with a required "Size" group and an optional "Extras" group."""
+    if category_id is None:
+        menu = (await client.get(f"/v1/restaurants/{rid}/menu", headers=ADMIN)).json()
+        category_id = next(c for c in menu[0]["categories"] if c["name"] == "Burgers")["id"]
+    created = await client.post(
+        f"/v1/restaurants/{rid}/items",
+        headers=ADMIN,
+        json={
+            "category_id": category_id,
+            "code": "T" + uuid.uuid4().hex[:8].upper(),
+            "name": f"Test Melt {uuid.uuid4().hex[:6]}",
+            "price_minor": 1000,
+            "option_groups": [
+                {
+                    "name": "Size",
+                    "min_select": 1,
+                    "max_select": 1,
+                    "options": [{"name": "Regular", "is_default": True}, {"name": "Large", "price_delta_minor": 200}],
+                },
+                {
+                    "name": "Extras",
+                    "min_select": 0,
+                    "max_select": 3,
+                    "options": [
+                        {"name": "Cheese", "price_delta_minor": 100},
+                        {"name": "Bacon", "price_delta_minor": 250},
+                    ],
+                },
+            ],
+        },
+    )
+    assert created.status_code == 201, created.text
+    return created.json()
+
+
+def _groups_payload(item: dict, *, with_ids: bool) -> list[dict]:
+    """The item's option groups as a dashboard re-sends them on save."""
+    drop = set() if with_ids else {"id"}
+    return [
+        {
+            **{k: v for k, v in group.items() if k not in drop | {"options"}},
+            "options": [{k: v for k, v in opt.items() if k not in drop} for opt in group["options"]],
+        }
+        for group in item["option_groups"]
+    ]
+
+
+def _option_ids(item: dict) -> dict[str, str]:
+    return {opt["name"]: opt["id"] for group in item["option_groups"] for opt in group["options"]}
+
+
+def _forget_menu(session) -> None:  # type: ignore[no-untyped-def]
+    """Make a long-lived test session re-read menu rows that the API changed meanwhile."""
+    from app.models import MenuItem, MenuItemOption, MenuItemOptionGroup
+
+    for obj in list(session.identity_map.values()):
+        if isinstance(obj, MenuItem | MenuItemOptionGroup | MenuItemOption):
+            session.expire(obj)
+
+
+async def test_item_save_keeps_option_ids_so_open_carts_survive(harness, session, restaurant, conversation) -> None:  # type: ignore[no-untyped-def]
+    from app.services import cart as cart_service
+    from app.services import orders
+    from tests.conftest import OPEN_NOW
+
+    client, *_ = harness
+    rid = restaurant.id
+    item = await _create_item(client, rid)
+    url = f"/v1/restaurants/{rid}/items/{item['id']}"
+    cart = await cart_service.get_or_create_cart(session, conversation)
+    await cart_service.add_item(session, restaurant, cart, item_ref=item["code"], options=["Large", "Bacon"])
+    cart_service.set_pickup(restaurant, cart, pickup_time="7:00 pm", customer_name="Jordan", now=OPEN_NOW)
+
+    price_only = await client.patch(url, headers=ADMIN, json={"price_minor": 1100})
+    assert price_only.status_code == 200, price_only.text
+    assert _option_ids(price_only.json()) == _option_ids(item)
+
+    # The dashboard sends every group back on each save, with or without their ids.
+    for with_ids in (False, True):
+        resent = await client.patch(
+            url,
+            headers=ADMIN,
+            json={"price_minor": 1200, "option_groups": _groups_payload(item, with_ids=with_ids)},
+        )
+        assert resent.status_code == 200, resent.text
+        saved = resent.json()
+        assert _option_ids(saved) == _option_ids(item)
+        assert [g["id"] for g in saved["option_groups"]] == [g["id"] for g in item["option_groups"]]
+        assert [[o["name"] for o in g["options"]] for g in saved["option_groups"]] == [
+            ["Regular", "Large"],
+            ["Cheese", "Bacon"],
+        ]
+
+    _forget_menu(session)
+    quote = await cart_service.quote(session, restaurant, cart)
+    assert quote.issues == []
+    assert quote.lines[0].unit_price_minor == 1200 + 200 + 250
+    order = await orders.place_order_from_cart(session, restaurant, conversation, cart, now=OPEN_NOW)
+    assert order.status == "placed"
+    await client.delete(url, headers=ADMIN)
+
+
+async def test_item_save_reconciles_option_groups(harness, session, restaurant, conversation) -> None:  # type: ignore[no-untyped-def]
+    import pytest
+
+    from app.services import cart as cart_service
+    from app.services import orders
+    from app.services.errors import ValidationFailed
+    from tests.conftest import OPEN_NOW
+
+    client, *_ = harness
+    rid = restaurant.id
+    item = await _create_item(client, rid)
+    url = f"/v1/restaurants/{rid}/items/{item['id']}"
+    ids = _option_ids(item)
+    cart = await cart_service.get_or_create_cart(session, conversation)
+    await cart_service.add_item(session, restaurant, cart, item_ref=item["code"], options=["Large", "Cheese"])
+    cart_service.set_pickup(restaurant, cart, pickup_time="7:00 pm", customer_name="Jordan", now=OPEN_NOW)
+
+    size, extras = _groups_payload(item, with_ids=True)
+    # Rename and re-price "Large" (matched by id); "Bacon" is matched by name, ignoring case
+    # and spaces; "Cheese" is dropped; "Avocado" is new and goes first.
+    size["options"][1].update(name="Extra Large", price_delta_minor=300)
+    extras["options"] = [
+        {"name": "Avocado", "price_delta_minor": 150},
+        {"name": "  BACON ", "price_delta_minor": 275},
+    ]
+    del extras["id"]
+    extras["name"] = "extras"
+    saved = await client.patch(url, headers=ADMIN, json={"option_groups": [size, extras]})
+    assert saved.status_code == 200, saved.text
+    body = saved.json()
+
+    assert [g["id"] for g in body["option_groups"]] == [g["id"] for g in item["option_groups"]]
+    assert body["option_groups"][1]["name"] == "extras"
+    after = _option_ids(body)
+    assert after["Extra Large"] == ids["Large"]
+    assert after["Regular"] == ids["Regular"]
+    assert after["  BACON "] == ids["Bacon"]
+    assert ids["Cheese"] not in after.values()
+    assert after["Avocado"] not in ids.values()
+    assert [o["name"] for o in body["option_groups"][1]["options"]] == ["Avocado", "  BACON "]
+    large = body["option_groups"][0]["options"][1]
+    assert (large["name"], large["price_delta_minor"]) == ("Extra Large", 300)
+    # What was saved is what a later read returns, in the same order.
+    assert (await client.get(url, headers=ADMIN)).json() == body
+
+    # The cart held "Cheese", which really is gone: that is reported, not silently dropped.
+    _forget_menu(session)
+    quote = await cart_service.quote(session, restaurant, cart)
+    assert quote.issues == [f"Line L1: An option on {item['name']} is no longer offered"]
+    assert [o.option for o in quote.lines[0].options] == ["Extra Large"]
+    with pytest.raises(ValidationFailed) as exc:
+        await orders.place_order_from_cart(session, restaurant, conversation, cart, now=OPEN_NOW)
+    assert exc.value.code == "CART_INVALID"
+
+    # An empty list still removes every group.
+    cleared = await client.patch(url, headers=ADMIN, json={"option_groups": []})
+    assert cleared.json()["option_groups"] == []
+    await client.delete(url, headers=ADMIN)
+
+
+async def _menu_and_category(client: httpx.AsyncClient, rid: uuid.UUID) -> tuple[dict, dict]:
+    menu = await client.post(
+        f"/v1/restaurants/{rid}/menus", headers=ADMIN, json={"name": f"Specials {uuid.uuid4().hex[:6]}"}
+    )
+    assert menu.status_code == 201, menu.text
+    category = await client.post(
+        f"/v1/restaurants/{rid}/menus/{menu.json()['id']}/categories", headers=ADMIN, json={"name": "Tonight"}
+    )
+    assert category.status_code == 201, category.text
+    return menu.json(), category.json()
+
+
+async def test_update_category_that_has_items_with_options(harness) -> None:  # type: ignore[no-untyped-def]
+    client, *_ = harness
+    rid = await _restaurant_id()
+    menu, category = await _menu_and_category(client, rid)
+    item = await _create_item(client, rid, category["id"])
+    url = f"/v1/restaurants/{rid}/categories/{category['id']}"
+
+    for change in ({"name": "Tonight only"}, {"description": "While it lasts"}, {"sort_order": 7}):
+        response = await client.patch(url, headers=ADMIN, json=change)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert {k: body[k] for k in change} == change
+        assert [i["id"] for i in body["items"]] == [item["id"]]
+        assert body["items"][0]["option_groups"] == item["option_groups"]
+
+    tree = (await client.get(f"/v1/restaurants/{rid}/menu", headers=ADMIN)).json()
+    stored = next(c for m in tree if m["id"] == menu["id"] for c in m["categories"])
+    assert (stored["name"], stored["description"], stored["sort_order"]) == ("Tonight only", "While it lasts", 7)
+
+    # The sibling routes return the same fully loaded shapes.
+    renamed = await client.patch(f"/v1/restaurants/{rid}/menus/{menu['id']}", headers=ADMIN, json={"name": "Late"})
+    assert renamed.status_code == 200, renamed.text
+    assert renamed.json()["categories"][0]["items"][0]["option_groups"] == item["option_groups"]
+    reordered = await client.patch(f"/v1/restaurants/{rid}/items/{item['id']}", headers=ADMIN, json={"sort_order": 3})
+    assert reordered.status_code == 200 and reordered.json()["option_groups"] == item["option_groups"]
+    await client.patch(f"/v1/restaurants/{rid}/menus/{menu['id']}", headers=ADMIN, json={"is_active": False})
+
+
+async def _menu_ids(client: httpx.AsyncClient, rid: uuid.UUID) -> tuple[set[str], set[str], set[str]]:
+    tree = (await client.get(f"/v1/restaurants/{rid}/menu", headers=ADMIN)).json()
+    categories = [c for m in tree for c in m["categories"]]
+    return (
+        {m["id"] for m in tree},
+        {c["id"] for c in categories},
+        {i["id"] for c in categories for i in c["items"]},
+    )
+
+
+async def test_delete_category_refuses_while_it_has_items(harness) -> None:  # type: ignore[no-untyped-def]
+    client, *_ = harness
+    rid = await _restaurant_id()
+    menu, category = await _menu_and_category(client, rid)
+    spare = (
+        await client.post(f"/v1/restaurants/{rid}/menus/{menu['id']}/categories", headers=ADMIN, json={"name": "Spare"})
+    ).json()
+    item = await _create_item(client, rid, category["id"])
+    url = f"/v1/restaurants/{rid}/categories/{category['id']}"
+
+    refused = await client.delete(url, headers=ADMIN)
+    assert refused.status_code == 409, refused.text
+    detail = refused.json()["detail"]
+    assert detail["error"] == "CATEGORY_NOT_EMPTY"
+    # The message names the one way out and does not suggest archiving, which is not enough.
+    assert "1 item." in detail["message"] and "Move them to another category first" in detail["message"]
+    assert "archive them" not in detail["message"].lower()
+    assert (detail["items"], detail["archived_items"]) == (1, 0)
+    _, categories, items = await _menu_ids(client, rid)
+    assert category["id"] in categories and item["id"] in items
+
+    # Archiving does not make the item disposable: its row must outlive the category.
+    await client.delete(f"/v1/restaurants/{rid}/items/{item['id']}", headers=ADMIN)
+    refused = await client.delete(url, headers=ADMIN)
+    assert refused.status_code == 409, refused.text
+    detail = refused.json()["detail"]
+    assert detail["error"] == "CATEGORY_NOT_EMPTY"
+    assert "archived" in detail["message"] and "Move them to another category first" in detail["message"]
+    assert (detail["items"], detail["archived_items"]) == (0, 1)
+    assert item["id"] in (await _menu_ids(client, rid))[2]
+
+    # Once the item is moved out, the empty category can go, and the item is still there.
+    moved = await client.patch(
+        f"/v1/restaurants/{rid}/items/{item['id']}", headers=ADMIN, json={"category_id": spare["id"]}
+    )
+    assert moved.status_code == 200, moved.text
+    assert (await client.delete(url, headers=ADMIN)).status_code == 204
+    _, categories, items = await _menu_ids(client, rid)
+    assert category["id"] not in categories and item["id"] in items
+    await client.patch(f"/v1/restaurants/{rid}/menus/{menu['id']}", headers=ADMIN, json={"is_active": False})
+
+
+async def test_delete_menu_refuses_while_it_has_items(harness) -> None:  # type: ignore[no-untyped-def]
+    client, *_ = harness
+    rid = await _restaurant_id()
+    menu, category = await _menu_and_category(client, rid)
+    item = await _create_item(client, rid, category["id"])
+    url = f"/v1/restaurants/{rid}/menus/{menu['id']}"
+
+    refused = await client.delete(url, headers=ADMIN)
+    assert refused.status_code == 409, refused.text
+    detail = refused.json()["detail"]
+    assert detail["error"] == "MENU_NOT_EMPTY"
+    assert "1 item" in detail["message"]
+    menus, categories, items = await _menu_ids(client, rid)
+    assert menu["id"] in menus and category["id"] in categories and item["id"] in items
+    await client.delete(f"/v1/restaurants/{rid}/items/{item['id']}", headers=ADMIN)
+    await client.patch(url, headers=ADMIN, json={"is_active": False})
+
+    # A menu whose categories hold no items is deleted together with those categories.
+    empty_menu, empty_category = await _menu_and_category(client, rid)
+    assert (await client.delete(f"/v1/restaurants/{rid}/menus/{empty_menu['id']}", headers=ADMIN)).status_code == 204
+    menus, categories, _ = await _menu_ids(client, rid)
+    assert empty_menu["id"] not in menus and empty_category["id"] not in categories
+
+
+# --- Concurrent and oversized webhook deliveries ---------------------------------------------
+
+
+# The Meta webhook is only served with WHATSAPP_PROVIDER=meta; these come from its own tests.
+from tests.test_meta_webhook import _inbound as _meta_inbound  # noqa: E402
+from tests.test_meta_webhook import _signed, meta_harness  # noqa: E402, F401
+
+
+def _new_wa_id() -> str:
+    return "1999" + str(uuid.uuid4().int)[:10]
+
+
+async def _stored_for(wa_id: str) -> tuple[int, int, list[Message]]:
+    """(customers, conversations, inbound messages) stored for one WhatsApp sender."""
+    from app.models import Customer
+
+    async with get_sessionmaker()() as s:
+        restaurant = await s.get(Restaurant, await _restaurant_id())
+        await set_tenant(s, restaurant.tenant_id)
+        customers = list(await s.scalars(select(Customer).where(Customer.wa_id == wa_id)))
+        ids = [c.id for c in customers]
+        conversations_ = list(await s.scalars(select(Conversation).where(Conversation.customer_id.in_(ids))))
+        messages = list(
+            await s.scalars(
+                select(Message)
+                .where(Message.conversation_id.in_([c.id for c in conversations_]), Message.direction == "in")
+                .order_by(Message.seq)
+            )
+        )
+        return len(customers), len(conversations_), messages
+
+
+async def test_concurrent_upserts_of_a_new_customer(engine_ready: None) -> None:
+    import asyncio
+
+    from app.services import conversations
+
+    wa_id = _new_wa_id()
+    async with get_sessionmaker()() as s:
+        restaurant = await s.get(Restaurant, await _restaurant_id())
+    tenant_id, restaurant_id = restaurant.tenant_id, restaurant.id
+
+    async def first_contact() -> tuple[uuid.UUID, uuid.UUID]:
+        async with get_sessionmaker()() as s:
+            await set_tenant(s, tenant_id)
+            customer = await conversations.upsert_customer(s, tenant_id, wa_id=wa_id, name="Sam")
+            conversation = await conversations.get_or_open_conversation(
+                s,
+                tenant_id=tenant_id,
+                restaurant_id=restaurant_id,
+                customer=customer,
+                channel="whatsapp",
+                channel_account_id=None,
+            )
+            await s.commit()
+            return customer.id, conversation.id
+
+    results = await asyncio.gather(*(first_contact() for _ in range(8)))
+    assert len({customer_id for customer_id, _ in results}) == 1
+    assert len({conversation_id for _, conversation_id in results}) == 1
+    customers, conversations_, _ = await _stored_for(wa_id)
+    assert (customers, conversations_) == (1, 1)
+
+    # A later contact keeps the stored name and picks up a changed wa_id.
+    async with get_sessionmaker()() as s:
+        await set_tenant(s, tenant_id)
+        again = await conversations.upsert_customer(s, tenant_id, wa_id=wa_id, name="Someone Else")
+        assert (again.id, again.name, again.wa_id) == (results[0][0], "Sam", wa_id)
+
+
+async def test_concurrent_first_messages_from_a_new_customer(meta_harness) -> None:  # type: ignore[no-untyped-def]  # noqa: F811
+    import asyncio
+
+    client, _, _, app = meta_harness
+    wa_id = _new_wa_id()
+    deliveries = [_signed(_meta_inbound(wa_id, f"wamid.{uuid.uuid4().hex}", f"message {n}")) for n in range(8)]
+    responses = await asyncio.gather(
+        *(client.post("/v1/webhooks/whatsapp", content=raw, headers=headers) for raw, headers in deliveries)
+    )
+    assert [r.status_code for r in responses] == [200] * 8
+    customers, conversations_, messages = await _stored_for(wa_id)
+    assert (customers, conversations_) == (1, 1)
+    assert sorted(m.content["text"] for m in messages) == [f"message {n}" for n in range(8)]
+    assert app.state.inbound_queue._queue.qsize() == 8
+
+
+async def test_concurrent_redeliveries_store_one_message(meta_harness) -> None:  # type: ignore[no-untyped-def]  # noqa: F811
+    import asyncio
+
+    client, _, _, app = meta_harness
+    wa_id = _new_wa_id()
+    raw, headers = _signed(_meta_inbound(wa_id, f"wamid.{uuid.uuid4().hex}", "one burger please"))
+    responses = await asyncio.gather(
+        *(client.post("/v1/webhooks/whatsapp", content=raw, headers=headers) for _ in range(10))
+    )
+    assert [r.status_code for r in responses] == [200] * 10
+    customers, conversations_, messages = await _stored_for(wa_id)
+    assert (customers, conversations_, len(messages)) == (1, 1, 1)
+    assert app.state.inbound_queue._queue.qsize() == 1
+
+
+async def test_overlong_inbound_text_is_truncated(meta_harness) -> None:  # type: ignore[no-untyped-def]  # noqa: F811
+    import time
+
+    from app.api.routes.webhooks import MAX_INBOUND_TEXT_CHARS
+
+    client, *_ = meta_harness
+    huge = "a" * 200_000  # no "@": the input that used to stall email masking for minutes
+
+    meta_wa_id = _new_wa_id()
+    raw, headers = _signed(_meta_inbound(meta_wa_id, f"wamid.{uuid.uuid4().hex}", huge))
+    started = time.perf_counter()
+    response = await client.post("/v1/webhooks/whatsapp", content=raw, headers=headers)
+    assert response.status_code == 200
+    assert time.perf_counter() - started < 2
+
+    _, _, messages = await _stored_for(meta_wa_id)
+    assert [m.content["text"] for m in messages] == ["a" * MAX_INBOUND_TEXT_CHARS]
+
+
+async def test_overlong_twilio_text_is_truncated(harness) -> None:  # type: ignore[no-untyped-def]
+    import time
+
+    from app.api.routes.webhooks import MAX_INBOUND_TEXT_CHARS
+
+    client, *_ = harness
+    wa_id = _new_wa_id()
+    started = time.perf_counter()
+    response = await _post_signed(client, INBOUND_PATH, INBOUND_URL, _inbound(wa_id, _sid(), "a" * 200_000))
+    assert response.status_code == 200
+    assert time.perf_counter() - started < 2
+    _, _, messages = await _stored_for(wa_id)
+    assert [m.content["text"] for m in messages] == ["a" * MAX_INBOUND_TEXT_CHARS]
+
+
+async def test_overlong_inbound_text_drops_the_raw_payload(meta_harness, monkeypatch) -> None:  # type: ignore[no-untyped-def]  # noqa: F811
+    """With raw payload storage on, the raw copy must not smuggle the full body past the cap."""
+    from app.api.routes import webhooks
+    from app.api.routes.webhooks import MAX_INBOUND_TEXT_CHARS
+
+    client, *_ = meta_harness
+    keep_raw = webhooks.get_settings().model_copy(update={"store_raw_webhook_payloads": True})
+    monkeypatch.setattr(webhooks, "get_settings", lambda: keep_raw)
+
+    wa_id = _new_wa_id()
+    for body in ("a normal message", "b" * 200_000):
+        raw, headers = _signed(_meta_inbound(wa_id, f"wamid.{uuid.uuid4().hex}", body))
+        assert (await client.post("/v1/webhooks/whatsapp", content=raw, headers=headers)).status_code == 200
+
+    _, _, (normal, huge) = await _stored_for(wa_id)
+    assert normal.content["text"] == "a normal message" and normal.content["raw"]
+    assert huge.content["text"] == "b" * MAX_INBOUND_TEXT_CHARS
+    assert "raw" not in huge.content
+    assert len(json.dumps(huge.content)) < MAX_INBOUND_TEXT_CHARS + 200
+
+
+async def test_inbound_message_does_not_deadlock_with_a_turn_in_flight(meta_harness) -> None:  # type: ignore[no-untyped-def]  # noqa: F811
+    """A worker turn updates the conversation and then the customer. A message arriving in
+    between must wait for the turn, not hold a lock the turn needs next."""
+    import asyncio
+
+    from app.models import Customer
+
+    client, *_ = meta_harness
+    wa_id = _new_wa_id()
+    raw, headers = _signed(_meta_inbound(wa_id, f"wamid.{uuid.uuid4().hex}", "hello"))
+    assert (await client.post("/v1/webhooks/whatsapp", content=raw, headers=headers)).status_code == 200
+
+    async with get_sessionmaker()() as turn:
+        restaurant = await turn.get(Restaurant, await _restaurant_id())
+        await set_tenant(turn, restaurant.tenant_id)
+        customer = await turn.scalar(select(Customer).where(Customer.wa_id == wa_id))
+        conversation = await turn.scalar(select(Conversation).where(Conversation.customer_id == customer.id))
+        conversation.state = {"pending": "something"}
+        await turn.flush()
+
+        raw, headers = _signed(_meta_inbound(wa_id, f"wamid.{uuid.uuid4().hex}", "and fries"))
+        second = asyncio.create_task(client.post("/v1/webhooks/whatsapp", content=raw, headers=headers))
+        await asyncio.sleep(0.5)  # the webhook is now waiting for the conversation row
+        assert not second.done()
+
+        customer.name = "Sam"
+        await asyncio.wait_for(turn.flush(), timeout=0.8)  # under Postgres's 1 s deadlock_timeout
+        await turn.commit()
+
+    assert (await second).status_code == 200
+    customers, conversations_, messages = await _stored_for(wa_id)
+    assert (customers, conversations_) == (1, 1)
+    assert [m.content["text"] for m in messages] == ["hello", "and fries"]
+
+
+async def test_delete_menu_sees_a_category_added_while_it_runs(harness) -> None:  # type: ignore[no-untyped-def]
+    """A category (with an item) committed while the delete is in flight must be counted,
+    not swept away by the cascade."""
+    import asyncio
+
+    from app.models import MenuCategory, MenuItem
+
+    client, *_ = harness
+    rid = await _restaurant_id()
+    menu = (await client.post(f"/v1/restaurants/{rid}/menus", headers=ADMIN, json={"name": "Racy"})).json()
+    url = f"/v1/restaurants/{rid}/menus/{menu['id']}"
+
+    async with get_sessionmaker()() as other:
+        restaurant = await other.get(Restaurant, rid)
+        await set_tenant(other, restaurant.tenant_id)
+        category = MenuCategory(tenant_id=restaurant.tenant_id, menu_id=uuid.UUID(menu["id"]), name="Late addition")
+        other.add(category)
+        await other.flush()
+        item = MenuItem(
+            tenant_id=restaurant.tenant_id,
+            restaurant_id=rid,
+            category_id=category.id,
+            code="R" + uuid.uuid4().hex[:8].upper(),
+            name="Late item",
+            price_minor=500,
+        )
+        other.add(item)
+        await other.flush()
+        item_id = str(item.id)
+
+        deletion = asyncio.create_task(client.delete(url, headers=ADMIN))
+        await asyncio.sleep(0.5)
+        assert not deletion.done()  # it waits for the category insert, which references the menu
+        await other.commit()
+
+    refused = await deletion
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["error"] == "MENU_NOT_EMPTY"
+    menus, _, items = await _menu_ids(client, rid)
+    assert menu["id"] in menus and item_id in items
+    await client.delete(f"/v1/restaurants/{rid}/items/{item_id}", headers=ADMIN)
+    await client.patch(url, headers=ADMIN, json={"is_active": False})

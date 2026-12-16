@@ -32,6 +32,11 @@ from app.models import ChannelAccount, ChannelType, Message
 from app.services import conversations
 
 log = get_logger(__name__)
+
+# WhatsApp caps a text message at 4096 characters. Anything far beyond that is not a real
+# customer message, so it is cut here, before masking, moderation or the model touch it.
+MAX_INBOUND_TEXT_CHARS = 8000
+
 router = APIRouter(prefix="/v1/webhooks", tags=["webhooks"])
 
 _FAILED_STATUSES = frozenset({"failed", "undelivered"})
@@ -64,6 +69,11 @@ async def _twilio_request(request: Request, settings: Settings, public_url: str)
     form: ImmutableMultiDict[str, str] = ImmutableMultiDict(fields)
 
     if settings.twilio_verify_signature:
+        if not settings.twilio_credentials_configured:
+            # Placeholder or missing credentials are public knowledge: a signature made
+            # with them proves nothing, so no request is accepted until real ones are set.
+            log.warning("twilio.not_configured")
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "Twilio credentials are not configured")
         url = public_url or str(request.url)
         auth_token = settings.twilio_auth_token.get_secret_value()
         if not twilio.verify_signature(auth_token, url, form, request.headers.get(twilio.SIGNATURE_HEADER)):
@@ -173,23 +183,31 @@ async def _ingest(message: InboundMessage) -> InboundJob | None:
     if account is None:
         log.warning("webhook.unknown_channel_account", channel_account_external_id=message.channel_account_external_id)
         return None
-    for attempt in range(2):
-        try:
-            return await _store_inbound(account, message)
-        except IntegrityError:
-            if await _already_stored(account, message.channel_message_id):
-                # The provider delivered a message we already have (unique tenant_id +
-                # channel_message_id): acknowledge it and do nothing.
-                log.info("webhook.duplicate", channel_message_id=message.channel_message_id)
-                return None
-            if attempt:
-                raise
-            # Otherwise two first messages from a new customer raced to create the
-            # customer row. It exists now, so storing again succeeds.
-    raise AssertionError("unreachable")
+    try:
+        return await _store_inbound(account, message)
+    except IntegrityError:
+        # Customers are upserted atomically, so the one constraint an inbound message can
+        # hit is unique (tenant_id, channel_message_id): the provider delivered a message
+        # we already have. Acknowledge it and do nothing. Anything else is a real error.
+        if not await _already_stored(account, message.channel_message_id):
+            raise
+        log.info("webhook.duplicate", channel_message_id=message.channel_message_id)
+        return None
 
 
 async def _store_inbound(account: ChannelAccount, message: InboundMessage) -> InboundJob:
+    text, raw = message.text, message.raw
+    if len(text) > MAX_INBOUND_TEXT_CHARS:
+        # Cap before any processing (masking, moderation, the model) sees the text. The raw
+        # payload repeats the full body, so it is not kept for such a message.
+        log.warning(
+            "webhook.text_truncated",
+            channel_message_id=message.channel_message_id,
+            length=len(text),
+            limit=MAX_INBOUND_TEXT_CHARS,
+        )
+        text = text[:MAX_INBOUND_TEXT_CHARS]
+        raw = None
     async with get_sessionmaker()() as session:
         await set_tenant(session, account.tenant_id)
         customer = await conversations.upsert_customer(
@@ -203,15 +221,17 @@ async def _store_inbound(account: ChannelAccount, message: InboundMessage) -> In
             channel=message.channel,
             channel_account_id=account.id,
         )
+        # Flush first so the only thing that can fail below is the message insert itself.
+        await session.flush()
         settings = get_settings()
         row = conversations.record_inbound(
             session,
             conversation,
             # Stored masked: nothing downstream needs a phone number or email from free text.
-            text=mask_pii(message.text)[0] if settings.pii_masking_enabled else message.text,
+            text=mask_pii(text)[0] if settings.pii_masking_enabled else text,
             kind=message.kind,
             channel_message_id=message.channel_message_id,
-            raw=message.raw if settings.store_raw_webhook_payloads else None,
+            raw=raw if settings.store_raw_webhook_payloads else None,
         )
         await session.commit()
         return InboundJob(tenant_id=account.tenant_id, conversation_id=conversation.id, message_id=row.id)
