@@ -41,17 +41,32 @@ os.environ.update(
         "DATABASE_URL": APP_URL,
         "DATABASE_ADMIN_URL": ADMIN_URL,
         "ADMIN_API_KEY": "test-admin-key",
+        # Every provider setting is pinned here so a developer's .env cannot change a test.
+        "WHATSAPP_PROVIDER": "twilio",
+        "WHATSAPP_SEND_ENABLED": "false",
+        "TWILIO_ACCOUNT_SID": "AC" + "0123456789abcdef" * 2,
+        "TWILIO_AUTH_TOKEN": "test-twilio-auth-token",
+        "TWILIO_VERIFY_SIGNATURE": "true",
+        "TWILIO_WEBHOOK_URL": "https://pingora.test/v1/webhooks/twilio/whatsapp",
+        "TWILIO_STATUS_CALLBACK_URL": "https://pingora.test/v1/webhooks/twilio/status",
+        "TWILIO_CONNECTIVITY_TEST_REPLY": "",
         "WHATSAPP_APP_SECRET": "test-app-secret",
         "WHATSAPP_VERIFY_TOKEN": "test-verify-token",
-        "WHATSAPP_SEND_ENABLED": "false",
+        "WHATSAPP_VERIFY_SIGNATURE": "true",
         "LLM_PROVIDER": "fake",
         "RUN_BACKGROUND_WORKERS": "false",
-        "SEED_WHATSAPP_PHONE_NUMBER_ID": "111222333444555",
+        # The sample restaurant listens on the Twilio Sandbox number.
+        "SEED_TWILIO_WHATSAPP_NUMBER": "whatsapp:+14155238886",
     }
 )
 
+import httpx  # noqa: E402
+
+from app.ai.fake_llm import ScriptedLLM  # noqa: E402
+from app.channels.types import OutboundMessage, SendResult  # noqa: E402
 from app.config import get_settings  # noqa: E402
 from app.db import session as db  # noqa: E402
+from app.main import create_app  # noqa: E402
 from app.models import Conversation, Customer, Restaurant  # noqa: E402
 from app.services import catalog, conversations  # noqa: E402
 
@@ -125,3 +140,36 @@ async def conversation(session: AsyncSession, restaurant: Restaurant, customer: 
         channel="whatsapp",
         channel_account_id=account.id if account else None,
     )
+
+
+class RecordingSender:
+    """A channel sender that records what would be sent instead of calling a provider."""
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, OutboundMessage]] = []
+        self.senders: list[str] = []
+        self.read: list[str] = []
+
+    async def send(self, *, account_external_id: str, recipient_id: str, message: OutboundMessage) -> SendResult:
+        self.sent.append((recipient_id, message))
+        self.senders.append(account_external_id)
+        return SendResult(channel_message_id=f"SMout{uuid.uuid4().hex}", ok=True)
+
+    async def send_template(
+        self, *, account_external_id: str, recipient_id: str, template_name: str, language: str, params: list[str]
+    ) -> SendResult:
+        return SendResult(channel_message_id=f"SMout{uuid.uuid4().hex}", ok=True)
+
+    async def mark_read(self, *, account_external_id: str, channel_message_id: str) -> None:
+        self.read.append(channel_message_id)
+
+
+@pytest_asyncio.fixture
+async def harness(engine_ready: None) -> AsyncIterator[tuple[httpx.AsyncClient, ScriptedLLM, RecordingSender, object]]:
+    """The app with a scripted model and a recording sender: (client, llm, sender, app)."""
+    llm, sender = ScriptedLLM(), RecordingSender()
+    app = create_app(llm=llm, sender=sender)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            yield client, llm, sender, app

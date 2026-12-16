@@ -99,7 +99,7 @@ def test_parse_local_time() -> None:
     assert hours.parse_local_time(r, "19:45", now).minute == 45
 
 
-# --- WhatsApp ---------------------------------------------------------------------------------------
+# --- WhatsApp (Meta Cloud API adapter; the Twilio adapter is covered in test_twilio.py) ----------------
 
 
 def test_signature_verification() -> None:

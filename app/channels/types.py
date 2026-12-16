@@ -1,5 +1,6 @@
-"""Channel-neutral message shapes. Adapters (WhatsApp today; web chat, SMS later) convert
-to and from these, so nothing behind the adapter knows which channel a customer used."""
+"""Channel-neutral message shapes. Provider adapters (WhatsApp through Twilio or the Meta
+Cloud API today; web chat, SMS later) convert to and from these, so nothing behind the
+adapter knows which channel or provider a customer used."""
 
 from __future__ import annotations
 
@@ -13,14 +14,33 @@ InboundKind = Literal["text", "button", "list", "location", "audio", "image", "u
 @dataclass(frozen=True)
 class InboundMessage:
     channel: str
-    channel_account_external_id: str  # e.g. WhatsApp phone_number_id that received it
-    channel_message_id: str
-    sender_id: str  # e.g. WhatsApp wa_id
+    # The business number that received it, as stored in ChannelAccount.external_id:
+    # the sender's digits for Twilio, the phone_number_id for the Meta Cloud API.
+    channel_account_external_id: str
+    channel_message_id: str  # provider message id (Twilio MessageSid, Meta wamid)
+    sender_id: str  # the customer's WhatsApp id: digits with country code
     sender_name: str | None
     kind: InboundKind
     text: str  # normalized: button replies arrive as "[button:confirm_order] Confirm"
     payload_id: str | None = None  # button / list reply id
     raw: dict | None = None
+
+
+@dataclass(frozen=True)
+class StatusUpdate:
+    """A delivery report for a message we sent."""
+
+    channel_account_external_id: str
+    channel_message_id: str
+    status: str  # queued | sent | delivered | read | failed | undelivered ...
+    recipient_id: str | None = None
+    error_code: str | None = None  # provider error code on failed / undelivered
+
+
+@dataclass
+class ParsedWebhook:
+    messages: list[InboundMessage] = field(default_factory=list)
+    statuses: list[StatusUpdate] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

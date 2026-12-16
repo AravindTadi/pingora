@@ -29,7 +29,9 @@ EMAIL_TOKEN = "[email]"
 PHONE_TOKEN = "[phone]"
 CARD_TOKEN = "[card]"
 
-_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+# The lookbehind pins a match to the start of a run of address characters. Without it the
+# engine retries from every position inside a long run that has no "@" (quadratic time).
+_EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 # A run of digits with the usual separators. Classified by digit count below, so short
 # numbers (quantities, times, prices, order numbers) are left alone.
 _DIGIT_RUN = re.compile(r"(?<![\w$#])\+?\(?\d(?:[\s().-]{0,2}\d){8,18}(?!\w)")
@@ -93,7 +95,10 @@ _RESERVED_TAGS = re.compile(r"</?\s*(?:customer_message|context|system_check|sys
 
 def wrap_customer_text(text: str) -> str:
     """Customer text as the model sees it: reserved tags removed, wrapped as data."""
-    cleaned = _RESERVED_TAGS.sub("", text)
+    # A tag needs a closing ">", so nothing after the last one can match. Stopping there
+    # keeps the scan linear when the text is full of unclosed "<system ..." openers.
+    end = text.rfind(">") + 1
+    cleaned = _RESERVED_TAGS.sub("", text[:end]) + text[end:]
     return f"<{CUSTOMER_TAG}>\n{cleaned}\n</{CUSTOMER_TAG}>"
 
 

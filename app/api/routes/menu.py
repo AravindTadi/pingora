@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 
 from fastapi import APIRouter, HTTPException, Response, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 
@@ -23,8 +23,10 @@ from app.schemas.restaurant import (
     MenuOut,
     MenuUpdate,
     OptionGroupIn,
+    OptionIn,
 )
 from app.services import catalog
+from app.services.errors import Conflict
 
 router = APIRouter(prefix="/v1/restaurants/{restaurant_id}", tags=["menu"])
 
@@ -55,6 +57,22 @@ async def _category(session: SessionDep, restaurant: Restaurant, category_id: uu
     return category
 
 
+async def _category_tree(session: SessionDep, restaurant: Restaurant, category_id: uuid.UUID) -> MenuCategory:
+    """The category with items, option groups and options loaded, ready to serialise."""
+    category = await session.scalar(
+        select(MenuCategory)
+        .options(
+            selectinload(MenuCategory.items)
+            .selectinload(MenuItem.option_groups)
+            .selectinload(MenuItemOptionGroup.options)
+        )
+        .where(MenuCategory.tenant_id == restaurant.tenant_id, MenuCategory.id == category_id)
+        .execution_options(populate_existing=True)
+    )
+    assert category is not None
+    return category
+
+
 async def _item(session: SessionDep, restaurant: Restaurant, item_id: uuid.UUID) -> MenuItem:
     item = await session.scalar(
         select(MenuItem)
@@ -69,21 +87,107 @@ async def _item(session: SessionDep, restaurant: Restaurant, item_id: uuid.UUID)
     return item
 
 
-def _build_groups(restaurant: Restaurant, groups: list[OptionGroupIn]) -> list[MenuItemOptionGroup]:
-    built = []
-    for g in groups:
+def _match_key(name: str) -> str:
+    return name.strip().casefold()
+
+
+def _pair_with_existing[In: (OptionGroupIn, OptionIn), Row: (MenuItemOptionGroup, MenuItemOption)](
+    incoming: list[In], existing: list[Row]
+) -> list[tuple[In, Row | None]]:
+    """Pair each incoming entry with the stored row it refers to: by id when the payload
+    carries one, otherwise by name (trimmed, case-insensitive). Each row is used once."""
+    unclaimed = {row.id: row for row in existing}
+    matched: dict[int, Row] = {}
+    for index, entry in enumerate(incoming):
+        if entry.id is not None and entry.id in unclaimed:
+            matched[index] = unclaimed.pop(entry.id)
+    for index, entry in enumerate(incoming):
+        if index in matched:
+            continue
+        key = _match_key(entry.name)
+        row = next((r for r in unclaimed.values() if _match_key(r.name) == key), None)
+        if row is not None:
+            matched[index] = unclaimed.pop(row.id)
+    return [(entry, matched.get(index)) for index, entry in enumerate(incoming)]
+
+
+def _sort_orders(incoming: list[OptionGroupIn] | list[OptionIn]) -> list[int]:
+    """The sort_order to store for each entry. Kept as sent when that already fixes the
+    order; when entries tie (clients often leave it at 0) the list position decides."""
+    sent = [entry.sort_order for entry in incoming]
+    if len(set(sent)) == len(sent):
+        return sent
+    ranked = sorted(range(len(sent)), key=lambda i: (sent[i], i))
+    orders = [0] * len(sent)
+    for rank, index in enumerate(ranked):
+        orders[index] = rank
+    return orders
+
+
+def _sync_groups(
+    restaurant: Restaurant, existing: list[MenuItemOptionGroup], groups: list[OptionGroupIn]
+) -> list[MenuItemOptionGroup]:
+    """Reconcile an item's option groups with the list sent by the client.
+
+    Rows that are still wanted are updated in place and keep their ids, because open carts
+    reference options by id. Only groups and options missing from the list are deleted
+    (by the delete-orphan cascade, once the returned list is assigned to the item).
+    """
+    result = []
+    for (g, group), group_order in zip(_pair_with_existing(groups, existing), _sort_orders(groups), strict=True):
         if g.max_select < g.min_select:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"{g.name}: max_select < min_select")
-        group = MenuItemOptionGroup(
-            tenant_id=restaurant.tenant_id,
-            name=g.name,
-            min_select=g.min_select,
-            max_select=g.max_select,
-            sort_order=g.sort_order,
+        if group is None:
+            group = MenuItemOptionGroup(tenant_id=restaurant.tenant_id, options=[])
+        group.name = g.name
+        group.min_select = g.min_select
+        group.max_select = g.max_select
+        group.sort_order = group_order
+        options = []
+        for (o, option), option_order in zip(
+            _pair_with_existing(g.options, group.options), _sort_orders(g.options), strict=True
+        ):
+            if option is None:
+                option = MenuItemOption(tenant_id=restaurant.tenant_id)
+            option.name = o.name
+            option.price_delta_minor = o.price_delta_minor
+            option.is_default = o.is_default
+            option.is_available = o.is_available
+            option.sort_order = option_order
+            options.append(option)
+        group.options = options
+        result.append(group)
+    return result
+
+
+async def _refuse_if_items_remain(session: SessionDep, category_ids: list[uuid.UUID], *, what: str, code: str) -> None:
+    """Deleting a category cascades to its items, and past orders point at those items.
+
+    So a menu or category can only be deleted once it holds no item rows at all. The caller
+    has locked the category rows, which keeps a concurrent request from adding an item.
+    """
+    if not category_ids:
+        return
+    active, archived = (
+        await session.execute(
+            select(
+                func.count().filter(MenuItem.is_archived.is_(False)),
+                func.count().filter(MenuItem.is_archived.is_(True)),
+            ).where(MenuItem.category_id.in_(category_ids))
         )
-        group.options = [MenuItemOption(tenant_id=restaurant.tenant_id, **o.model_dump()) for o in g.options]
-        built.append(group)
-    return built
+    ).one()
+    total = active + archived
+    if total:
+        count = f"{total} {'item' if total == 1 else 'items'}"
+        if archived:
+            count += f" ({archived} archived)" if active else ", all archived" if total > 1 else ", which is archived"
+        raise Conflict(
+            f"This {what} still contains {count}. Move them to another category first; "
+            f"archived items count too, because past orders refer to them.",
+            code=code,
+            items=active,
+            archived_items=archived,
+        )
 
 
 # --- Full menu tree ----------------------------------------------------------------------------
@@ -118,6 +222,13 @@ async def update_menu(menu_id: uuid.UUID, body: MenuUpdate, restaurant: Restaura
 @router.delete("/menus/{menu_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_menu(menu_id: uuid.UUID, restaurant: RestaurantDep, session: SessionDep) -> Response:
     menu = await _menu(session, restaurant, menu_id)
+    # Lock the menu first: a category being added to it right now then waits for this delete
+    # (its foreign-key check needs the menu row) instead of slipping in after the item check.
+    await session.execute(select(Menu.id).where(Menu.id == menu.id).with_for_update())
+    category_ids = list(
+        await session.scalars(select(MenuCategory.id).where(MenuCategory.menu_id == menu.id).with_for_update())
+    )
+    await _refuse_if_items_remain(session, category_ids, what="menu", code="MENU_NOT_EMPTY")
     await session.delete(menu)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -144,13 +255,14 @@ async def update_category(
     for key, value in body.model_dump(exclude_unset=True).items():
         setattr(category, key, value)
     await session.flush()
-    await session.refresh(category, ["items"])
-    return category
+    return await _category_tree(session, restaurant, category.id)
 
 
 @router.delete("/categories/{category_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_category(category_id: uuid.UUID, restaurant: RestaurantDep, session: SessionDep) -> Response:
     category = await _category(session, restaurant, category_id)
+    await session.execute(select(MenuCategory.id).where(MenuCategory.id == category.id).with_for_update())
+    await _refuse_if_items_remain(session, [category.id], what="category", code="CATEGORY_NOT_EMPTY")
     await session.delete(category)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -168,7 +280,7 @@ async def create_item(body: ItemCreate, restaurant: RestaurantDep, session: Sess
     await _category(session, restaurant, body.category_id)
     data = body.model_dump(exclude={"option_groups"})
     item = MenuItem(tenant_id=restaurant.tenant_id, restaurant_id=restaurant.id, currency=restaurant.currency, **data)
-    item.option_groups = _build_groups(restaurant, body.option_groups)
+    item.option_groups = _sync_groups(restaurant, [], body.option_groups)
     session.add(item)
     try:
         await session.flush()
@@ -186,7 +298,7 @@ async def update_item(item_id: uuid.UUID, body: ItemUpdate, restaurant: Restaura
     for key, value in data.items():
         setattr(item, key, value)
     if body.option_groups is not None:
-        item.option_groups = _build_groups(restaurant, body.option_groups)
+        item.option_groups = _sync_groups(restaurant, list(item.option_groups), body.option_groups)
     await session.flush()
     return await _item(session, restaurant, item.id)
 

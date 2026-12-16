@@ -1,4 +1,7 @@
-"""WhatsApp Business Cloud API client (Graph API) for sending messages."""
+"""WhatsApp Business Cloud API (Meta Graph API) client for sending messages.
+
+Selected with WHATSAPP_PROVIDER=meta; the default provider is Twilio
+(``app/integrations/twilio``)."""
 
 from __future__ import annotations
 

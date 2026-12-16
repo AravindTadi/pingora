@@ -19,8 +19,9 @@ from typing import Any
 from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.db.session import create_engine
+from app.integrations.twilio.addresses import sender_digits
 from app.models import (
     ChannelAccount,
     Menu,
@@ -34,6 +35,9 @@ from app.models import (
 )
 
 SLUG = "maple-street-grill"
+# Twilio's shared WhatsApp Sandbox number, used until the restaurant has its own sender.
+TWILIO_SANDBOX_NUMBER = "whatsapp:+14155238886"
+META_PLACEHOLDER_ID = "000000000000000"
 
 # Reusable option groups ----------------------------------------------------------------------
 DONENESS = ("Doneness", 1, 1, [("Medium Rare", 0), ("Medium", 0, True), ("Medium Well", 0), ("Well Done", 0)])
@@ -514,14 +518,42 @@ def _group(tenant_id: Any, spec: tuple[Any, ...], sort: int) -> MenuItemOptionGr
     return group
 
 
+def channel_external_id(settings: Settings) -> str:
+    """The WhatsApp sender the sample restaurant listens on, for the selected provider."""
+    if settings.whatsapp_provider == "meta":
+        return os.getenv("SEED_WHATSAPP_PHONE_NUMBER_ID") or META_PLACEHOLDER_ID
+    configured = sender_digits(os.getenv("SEED_TWILIO_WHATSAPP_NUMBER") or "")
+    return configured or sender_digits(TWILIO_SANDBOX_NUMBER)
+
+
 async def seed(reset: bool = False) -> None:
     settings = get_settings()
+    external_id = channel_external_id(settings)
+    display_phone = os.getenv("SEED_WHATSAPP_DISPLAY_PHONE") or "+1 512-555-0142"
     engine = create_engine(settings, admin=True)
     sessionmaker = async_sessionmaker(engine, expire_on_commit=False)
     async with sessionmaker() as session:
         existing = await session.scalar(select(Restaurant).where(Restaurant.slug == SLUG))
         if existing and not reset:
             print(f"Sample restaurant already exists: {existing.id} (use --reset to recreate)")
+            # Keep the restaurant reachable after a change of sender or provider, without a reset.
+            connected = await session.scalar(
+                select(ChannelAccount).where(
+                    ChannelAccount.channel == "whatsapp", ChannelAccount.external_id == external_id
+                )
+            )
+            if connected is None and external_id != META_PLACEHOLDER_ID:
+                session.add(
+                    ChannelAccount(
+                        tenant_id=existing.tenant_id,
+                        restaurant_id=existing.id,
+                        channel="whatsapp",
+                        external_id=external_id,
+                        display_phone=display_phone,
+                    )
+                )
+                await session.commit()
+                print(f"Connected WhatsApp sender {external_id} ({settings.whatsapp_provider}) to it")
             await engine.dispose()
             return
         if existing:
@@ -595,8 +627,8 @@ async def seed(reset: bool = False) -> None:
                 tenant_id=tenant.id,
                 restaurant_id=restaurant.id,
                 channel="whatsapp",
-                external_id=os.getenv("SEED_WHATSAPP_PHONE_NUMBER_ID", "000000000000000"),
-                display_phone=os.getenv("SEED_WHATSAPP_DISPLAY_PHONE", "+1 512-555-0142"),
+                external_id=external_id,
+                display_phone=display_phone,
             )
         )
 

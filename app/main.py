@@ -39,10 +39,12 @@ def create_app(
         sessionmaker = init_engine(settings)
         if sender is not None:
             channel_sender: ChannelSender = sender
-        elif settings.whatsapp_provider == "twilio":
-            channel_sender = TwilioWhatsAppClient(settings)
-        else:
+        elif settings.whatsapp_provider == "meta":
             channel_sender = WhatsAppClient(settings)
+        else:
+            channel_sender = TwilioWhatsAppClient(settings)
+            if not settings.twilio_credentials_configured:
+                log.warning("twilio.not_configured", hint="set TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN")
         orchestrator = Orchestrator(llm or build_llm_client(settings), settings)
         processor = InboundProcessor(sessionmaker, orchestrator, channel_sender)
         queue = LocalQueue(processor.handle, settings.worker_concurrency, on_dead_letter=processor.on_dead_letter)

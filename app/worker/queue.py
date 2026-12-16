@@ -1,6 +1,6 @@
 """Inbound message queue.
 
-The webhook must answer Meta within milliseconds, while an AI turn takes seconds, so
+The webhook must answer the provider within milliseconds, while an AI turn takes seconds, so
 inbound messages are processed asynchronously. ``LocalQueue`` runs workers inside the API
 process, which is all a single-restaurant MVP needs. The production design swaps in SQS
 FIFO (MessageGroupId = conversation id) behind the same ``InboundQueue`` protocol, with

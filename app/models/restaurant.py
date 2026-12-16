@@ -1,7 +1,7 @@
 """Tenant, Restaurant, OperatingHours and ChannelAccount.
 
 ``tenant``, ``restaurant`` and ``channel_account`` are routing tables: they are read
-before a tenant is known (for example to map a WhatsApp phone number id to a restaurant)
+before a tenant is known (for example to map a WhatsApp sender number to a restaurant)
 so they are not under row-level security. Everything else is.
 """
 
@@ -131,7 +131,8 @@ class ChannelAccount(UUIDPrimaryKeyMixin, TenantMixin, TimestampMixin, Base):
         ForeignKey("restaurant.id", ondelete="CASCADE"), index=True, nullable=False
     )
     channel: Mapped[str] = mapped_column(String(20), default=ChannelType.WHATSAPP, nullable=False)
-    # For WhatsApp: the phone_number_id Meta sends in every webhook.
+    # For WhatsApp: the sender's number as digits with country code (Twilio), or the
+    # phone_number_id Meta sends in every webhook. It is how a webhook finds its restaurant.
     external_id: Mapped[str] = mapped_column(String(64), nullable=False)
     display_phone: Mapped[str | None] = mapped_column(String(32))
     # Per-tenant access tokens live in Secrets Manager; MVP falls back to the global token.

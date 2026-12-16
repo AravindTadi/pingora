@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from functools import lru_cache
 from typing import Literal
 
 from pydantic import SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_TWILIO_ACCOUNT_SID = re.compile(r"AC[0-9a-fA-F]{32}")
 
 
 class Settings(BaseSettings):
@@ -59,33 +62,36 @@ class Settings(BaseSettings):
     moderation_blocked_terms: list[str] = []
 
     # --- WhatsApp provider selection -----------------------------------------
-    # "meta" uses the Business Cloud API directly; "twilio" uses Twilio Programmable
-    # Messaging (useful for Sandbox dev and as a production BSP alternative).
-    whatsapp_provider: Literal["meta", "twilio"] = "meta"
+    # "twilio" (default) uses Twilio Programmable Messaging: the Sandbox for development,
+    # a registered WhatsApp sender in production. "meta" calls the WhatsApp Business
+    # Cloud API directly. Only the selected provider's webhook routes are served.
+    whatsapp_provider: Literal["twilio", "meta"] = "twilio"
+    whatsapp_send_enabled: bool = True  # set false to log outbound messages instead of sending
 
-    # --- WhatsApp Business Cloud API (Meta) ----------------------------------
+    # --- Twilio Programmable Messaging ---------------------------------------
+    twilio_api_base_url: str = "https://api.twilio.com"
+    twilio_account_sid: str = ""  # "AC" + 32 hex characters, from the Twilio Console
+    twilio_auth_token: SecretStr = SecretStr("")
+    twilio_verify_signature: bool = True  # never turn off outside local experiments
+    # The exact public URLs configured in Twilio, query string included. Twilio signs
+    # each request with the URL it called, so behind a tunnel or proxy these must be set;
+    # when empty the URL of the request as the app sees it is used.
+    #   inbound messages : https://<host>/v1/webhooks/twilio/whatsapp
+    #   delivery reports : https://<host>/v1/webhooks/twilio/status
+    # The status URL is also sent as StatusCallback with every outbound message.
+    twilio_webhook_url: str = ""
+    twilio_status_callback_url: str = ""
+    # Connectivity test only: when set, an inbound message is answered at once with this
+    # text as TwiML and is not stored or passed to the assistant. Leave empty to take orders.
+    twilio_connectivity_test_reply: str = ""
+
+    # --- WhatsApp Business Cloud API (Meta), used when whatsapp_provider = "meta" ---
     whatsapp_api_base_url: str = "https://graph.facebook.com"
     whatsapp_api_version: str = "v27.0"
     whatsapp_access_token: SecretStr = SecretStr("")
     whatsapp_app_secret: SecretStr = SecretStr("")
     whatsapp_verify_token: SecretStr = SecretStr("")
     whatsapp_verify_signature: bool = True
-    whatsapp_send_enabled: bool = True  # set false to log outbound messages instead of sending
-
-    # --- Twilio Programmable Messaging ---------------------------------------
-    twilio_api_base_url: str = "https://api.twilio.com"
-    twilio_account_sid: str = ""
-    twilio_auth_token: SecretStr = SecretStr("")
-    twilio_verify_signature: bool = True
-    # Public URL Twilio hits (used in signature verification). Leave empty to use the
-    # request's own URL as seen by FastAPI — fine if no proxy rewrites host/path.
-    twilio_webhook_url: str = ""
-    # When set, outbound sends use Twilio's Content API (required for the "Try it out"
-    # numbers and for business-initiated messages). The template MUST have a single
-    # body variable {{1}} — we pass the reply text as variable "1". Leave empty to use
-    # freeform Body= (works for the classic Sandbox and approved production numbers
-    # within the 24-hour WhatsApp window).
-    twilio_content_sid: str = ""
 
     # --- Background work -----------------------------------------------------
     worker_concurrency: int = 4
@@ -102,11 +108,25 @@ class Settings(BaseSettings):
     def _defaults(self) -> Settings:
         if not self.database_admin_url:
             self.database_admin_url = self.database_url
+        if self.is_production and self.whatsapp_provider == "twilio":
+            if not self.twilio_credentials_configured:
+                raise ValueError("TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN must be set in production")
+            if not self.twilio_verify_signature:
+                raise ValueError("TWILIO_VERIFY_SIGNATURE must be true in production")
+            if self.twilio_connectivity_test_reply:
+                raise ValueError("TWILIO_CONNECTIVITY_TEST_REPLY must be empty in production")
         return self
 
     @property
     def is_production(self) -> bool:
         return self.environment == "production"
+
+    @property
+    def twilio_credentials_configured(self) -> bool:
+        """True once real Twilio credentials replace the placeholders."""
+        return bool(_TWILIO_ACCOUNT_SID.fullmatch(self.twilio_account_sid)) and bool(
+            self.twilio_auth_token.get_secret_value()
+        )
 
 
 @lru_cache

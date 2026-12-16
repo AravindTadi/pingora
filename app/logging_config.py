@@ -9,8 +9,9 @@ import structlog
 
 from app.config import Settings
 
-# Not personal data, and needed verbatim to debug (the WhatsApp business number's Meta id).
-_UNMASKED_LOG_KEYS = frozenset({"timestamp", "phone_number_id"})
+# Not personal data, and needed verbatim to debug: the restaurant's own WhatsApp sender
+# (the Twilio number's digits, or the Meta phone_number_id).
+_UNMASKED_LOG_KEYS = frozenset({"timestamp", "channel_account_external_id"})
 
 
 def _mask_pii(_: object, __: str, event_dict: structlog.types.EventDict) -> structlog.types.EventDict:

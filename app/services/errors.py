@@ -35,6 +35,11 @@ class ItemUnavailable(DomainError):
     http_status = 409
 
 
+class Conflict(DomainError):
+    code = "CONFLICT"
+    http_status = 409
+
+
 class RestaurantClosed(DomainError):
     code = "RESTAURANT_CLOSED"
     http_status = 409

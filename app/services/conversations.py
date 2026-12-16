@@ -6,7 +6,8 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import (
@@ -18,6 +19,21 @@ from app.models import (
     MessageRole,
 )
 
+# Delivery reports can arrive more than once and out of order, so a message's status only
+# ever moves forward along this ranking. A late "sent" never overwrites "delivered".
+_DELIVERY_RANK = {
+    "accepted": 0,
+    "scheduled": 0,
+    "queued": 0,
+    "sending": 1,
+    "sent": 2,
+    "failed": 3,
+    "undelivered": 3,
+    "canceled": 3,
+    "delivered": 4,
+    "read": 5,
+}
+
 
 def normalize_phone(raw: str) -> str:
     """WhatsApp ids are digits with country code; store E.164 (+15125550123)."""
@@ -28,15 +44,24 @@ def normalize_phone(raw: str) -> str:
 async def upsert_customer(
     session: AsyncSession, tenant_id: uuid.UUID, *, wa_id: str, name: str | None = None
 ) -> Customer:
+    """Find or create the customer for a WhatsApp sender.
+
+    Atomic: several first messages from one new number can arrive at the same moment, so
+    the insert lets the unique (tenant_id, phone_e164) constraint pick a winner instead of
+    checking first. A concurrent loser waits for the winner's transaction, then reads its row.
+    """
     phone = normalize_phone(wa_id)
+    inserted = await session.scalar(
+        pg_insert(Customer)
+        .values(tenant_id=tenant_id, phone_e164=phone, wa_id=wa_id, name=name, notes={})
+        .on_conflict_do_nothing(index_elements=[Customer.tenant_id, Customer.phone_e164])
+        .returning(Customer.id)
+    )
     customer = await session.scalar(
         select(Customer).where(Customer.tenant_id == tenant_id, Customer.phone_e164 == phone)
     )
-    if customer is None:
-        customer = Customer(tenant_id=tenant_id, phone_e164=phone, wa_id=wa_id, name=name, notes={})
-        session.add(customer)
-        await session.flush()
-    else:
+    assert customer is not None
+    if inserted is None:
         if name and not customer.name:
             customer.name = name
         if customer.wa_id != wa_id:
@@ -56,6 +81,11 @@ async def get_or_open_conversation(
     now: datetime | None = None,
 ) -> Conversation:
     now = now or datetime.now(UTC)
+    # Nothing in the schema stops two active conversations for one customer, so serialise the
+    # check-then-open per customer: concurrent messages then share a conversation. An advisory
+    # lock rather than a lock on the customer row, because a worker turn updates the
+    # conversation and then the customer, and this path would hold them in the opposite order.
+    await session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"), {"k": f"cust:{customer.id}"})
     conversation = await session.scalar(
         select(Conversation)
         .where(
@@ -86,6 +116,10 @@ async def get_or_open_conversation(
         )
         session.add(conversation)
         await session.flush()
+    elif channel_account_id is not None and conversation.channel_account_id != channel_account_id:
+        # Replies go out from the number the customer wrote to most recently (it changes
+        # when a restaurant moves to a new sender or provider).
+        conversation.channel_account_id = channel_account_id
     return conversation
 
 
@@ -142,6 +176,30 @@ def record_outbound(
     )
     session.add(message)
     return message
+
+
+async def record_delivery_status(
+    session: AsyncSession, tenant_id: uuid.UUID, *, channel_message_id: str, status: str
+) -> None:
+    """Apply a provider delivery report to the outbound message it belongs to.
+
+    Unknown statuses, repeats and reports older than what is stored change nothing.
+    """
+    status = status.lower()
+    rank = _DELIVERY_RANK.get(status)
+    if rank is None:
+        return
+    earlier = [name for name, value in _DELIVERY_RANK.items() if value < rank]
+    await session.execute(
+        update(Message)
+        .where(
+            Message.tenant_id == tenant_id,
+            Message.channel_message_id == channel_message_id,
+            Message.direction == MessageDirection.OUTBOUND,
+            or_(Message.delivery_status.is_(None), Message.delivery_status.in_(earlier)),
+        )
+        .values(delivery_status=status)
+    )
 
 
 def record_llm_message(

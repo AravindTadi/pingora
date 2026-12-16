@@ -1,35 +1,56 @@
-"""Twilio Programmable Messaging client for WhatsApp.
+"""Twilio Programmable Messaging client for sending WhatsApp messages.
 
-The Twilio adapter is intentionally plain-text only: Twilio Sandbox doesn't support
-interactive reply buttons, and we don't need them for dev. Button fallbacks are
-appended to the message body the same way the Meta client handles over-length bodies.
+Replies inside WhatsApp's 24-hour customer service window are free-form text (``Body``).
+Outside it WhatsApp only accepts approved templates, which Twilio addresses by Content
+SID (``ContentSid`` + ``ContentVariables``).
+
+The adapter is text only: reply buttons are rendered as "Reply '...'" hints, because
+interactive messages on Twilio need a Content template per message shape.
+
+API reference: https://www.twilio.com/docs/messaging/api/message-resource
 """
 
 from __future__ import annotations
 
-import base64
 import json
+import re
+from typing import Any
 
 import httpx
 
 from app.channels.types import OutboundMessage, SendResult
 from app.config import Settings
+from app.integrations.twilio.addresses import to_whatsapp_address
 from app.logging_config import get_logger
 
 log = get_logger(__name__)
 
-MAX_TEXT = 1600  # Twilio hard limit per message
-WHATSAPP_PREFIX = "whatsapp:"
+# Twilio rejects a Body over 1,600 characters. Stay under it so characters that count
+# double (emoji) cannot tip a chunk over the limit.
+MAX_BODY = 1500
+_CONTENT_SID = re.compile(r"HX[0-9a-fA-F]{32}")
 
 
-def _wa(number: str) -> str:
-    """Normalize a bare E.164 (with or without '+') to Twilio's 'whatsapp:+...' form."""
-    n = number.strip()
-    if n.startswith(WHATSAPP_PREFIX):
-        return n
-    if not n.startswith("+"):
-        n = "+" + n
-    return WHATSAPP_PREFIX + n
+def split_text(text: str, limit: int = MAX_BODY) -> list[str]:
+    """Split ``text`` into chunks of at most ``limit`` characters.
+
+    Breaks at a line break when there is one, otherwise at a space, so an order summary
+    is never cut mid-line and its total is never dropped.
+    """
+    chunks: list[str] = []
+    rest = text.strip()
+    while len(rest) > limit:
+        window = rest[: limit + 1]
+        cut = window.rfind("\n")
+        if cut <= 0:
+            cut = window.rfind(" ")
+        if cut <= 0:
+            cut = limit
+        chunks.append(rest[:cut].rstrip())
+        rest = rest[cut:].lstrip()
+    if rest:
+        chunks.append(rest)
+    return chunks
 
 
 class TwilioWhatsAppClient:
@@ -41,8 +62,8 @@ class TwilioWhatsAppClient:
         await self._http.aclose()
 
     def _url(self) -> str:
-        account_sid = self._settings.twilio_account_sid
-        return f"{self._settings.twilio_api_base_url}/2010-04-01/Accounts/{account_sid}/Messages.json"
+        s = self._settings
+        return f"{s.twilio_api_base_url}/2010-04-01/Accounts/{s.twilio_account_sid}/Messages.json"
 
     def _auth(self) -> httpx.BasicAuth:
         return httpx.BasicAuth(
@@ -51,71 +72,86 @@ class TwilioWhatsAppClient:
         )
 
     @staticmethod
-    def _flatten(message: OutboundMessage) -> str:
-        """Collapse button hints into plain text (sandbox has no interactive messages)."""
+    def render_text(message: OutboundMessage) -> str:
+        """The message as plain text, with reply buttons turned into typed-reply hints."""
         text = message.text
         if message.buttons:
             text += "\n\n" + " / ".join(f"Reply '{b.title}'" for b in message.buttons)
-        return text[:MAX_TEXT]
+        return text
 
     async def _post(self, data: dict[str, str]) -> SendResult:
-        if not self._settings.whatsapp_send_enabled:
+        settings = self._settings
+        if not settings.whatsapp_send_enabled:
             log.info("twilio.send_disabled", to=data.get("To"))
             return SendResult(channel_message_id=None, ok=True)
+        if not settings.twilio_credentials_configured:
+            log.warning("twilio.not_configured")
+            return SendResult(channel_message_id=None, ok=False, error="Twilio credentials are not configured")
+        if settings.twilio_status_callback_url:
+            data = {**data, "StatusCallback": settings.twilio_status_callback_url}
         try:
             response = await self._http.post(self._url(), data=data, auth=self._auth())
         except httpx.HTTPError as exc:
+            # The outcome is unknown (the request may have reached Twilio), so it is
+            # reported as failed and never retried here: a retry could send it twice.
             log.warning("twilio.send_failed", error=str(exc))
             return SendResult(channel_message_id=None, ok=False, error=str(exc))
+        body = _json(response)
         if response.status_code >= 400:
-            log.warning("twilio.send_rejected", status=response.status_code, body=response.text[:500])
-            return SendResult(channel_message_id=None, ok=False, error=f"HTTP {response.status_code}")
-        body = response.json()
+            code = body.get("code")
+            log.warning("twilio.send_rejected", status=response.status_code, code=code, message=body.get("message"))
+            error = f"HTTP {response.status_code}" + (f" (Twilio error {code})" if code else "")
+            return SendResult(channel_message_id=None, ok=False, error=error)
+        # A SID means Twilio accepted the message, not that it was delivered; delivery
+        # arrives later on the status callback.
         return SendResult(channel_message_id=body.get("sid"), ok=True)
 
     async def send(self, *, account_external_id: str, recipient_id: str, message: OutboundMessage) -> SendResult:
-        text = self._flatten(message)
-        data: dict[str, str] = {"From": _wa(account_external_id), "To": _wa(recipient_id)}
-        content_sid = self._settings.twilio_content_sid
-        if content_sid:
-            # WhatsApp caps a single template variable at 1024 chars.
-            data["ContentSid"] = content_sid
-            data["ContentVariables"] = json.dumps({"1": text[:1024]})
-        else:
-            data["Body"] = text
-        return await self._post(data)
+        """Send free-form text. A long message goes out as several messages, in order; the
+        result carries the last one's SID, or the first failure."""
+        chunks = split_text(self.render_text(message))
+        result = SendResult(channel_message_id=None, ok=False, error="Empty message")
+        for chunk in chunks:
+            result = await self._post(
+                {
+                    "From": to_whatsapp_address(account_external_id),
+                    "To": to_whatsapp_address(recipient_id),
+                    "Body": chunk,
+                }
+            )
+            if not result.ok:
+                break
+        return result
 
     async def send_template(
         self, *, account_external_id: str, recipient_id: str, template_name: str, language: str, params: list[str]
     ) -> SendResult:
-        """Twilio Sandbox doesn't gate on templates, so fall back to plain text.
+        """Send an approved template, required outside the 24-hour customer service window.
 
-        For production we'd look up a Content SID (HX...) mapped to template_name and
-        post ContentSid + ContentVariables; sandbox dev doesn't need that."""
-        text = f"[{template_name}] " + " ".join(params) if params else f"[{template_name}]"
-        return await self.send(
-            account_external_id=account_external_id,
-            recipient_id=recipient_id,
-            message=OutboundMessage(text=text),
-        )
+        ``template_name`` is the template's Twilio Content SID (``HX...``). ``language``
+        is unused: a Content template already carries its language. ``params`` fill the
+        template variables ``{{1}}``, ``{{2}}``, ... in order.
+        """
+        if not _CONTENT_SID.fullmatch(template_name):
+            log.warning("twilio.template_not_content_sid", template=template_name)
+            return SendResult(channel_message_id=None, ok=False, error="Template is not a Twilio Content SID (HX...)")
+        data = {
+            "From": to_whatsapp_address(account_external_id),
+            "To": to_whatsapp_address(recipient_id),
+            "ContentSid": template_name,
+        }
+        if params:
+            data["ContentVariables"] = json.dumps({str(i): value for i, value in enumerate(params, start=1)})
+        return await self._post(data)
 
     async def mark_read(self, *, account_external_id: str, channel_message_id: str) -> None:
-        """Twilio has no read-receipt / typing-indicator API; no-op."""
+        """Read receipts and typing indicators are not sent through Twilio; nothing to do."""
         return None
 
 
-def verify_signature(auth_token: str, url: str, params: dict[str, str], header_value: str | None) -> bool:
-    """Validate X-Twilio-Signature.
-
-    Twilio computes HMAC-SHA1 over (full request URL + concat of sorted key+value pairs
-    of the POST params) with the account auth token, then base64 encodes it.
-    """
-    if not header_value or not auth_token:
-        return False
-    import hashlib
-    import hmac
-
-    data = url + "".join(k + params[k] for k in sorted(params))
-    digest = hmac.new(auth_token.encode(), data.encode(), hashlib.sha1).digest()
-    expected = base64.b64encode(digest).decode()
-    return hmac.compare_digest(expected, header_value)
+def _json(response: httpx.Response) -> dict[str, Any]:
+    try:
+        body = response.json()
+    except ValueError:
+        return {}
+    return body if isinstance(body, dict) else {}
