@@ -34,9 +34,10 @@ PENDING_KEY = "pending_confirmation"
 PENDING_AT_KEY = "pending_confirmation_at"
 
 # A typed confirmation must be nothing but a yes: "yes please" confirms, "yes but no fries"
-# does not, so a change request can never ride along with a confirmation.
+# does not, so a change request can never ride along with a confirmation. "Confirm order" is
+# the Confirm button's title: on a text-only channel the customer types it instead of tapping.
 _AFFIRMATIVE = re.compile(
-    r"\b(yes|yeah|yep|yup|y|sure|ok|okay|confirm(ed)?|correct|looks good|sounds good|perfect|"
+    r"\b(yes|yeah|yep|yup|y|sure|ok|okay|confirm(ed)?( (the |my )?order)?|correct|looks good|sounds good|perfect|"
     r"place (it|the order|my order)|go ahead|do it|that'?s (right|it|correct|all)|great)\b",
     re.IGNORECASE,
 )

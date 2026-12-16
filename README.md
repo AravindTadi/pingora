@@ -12,15 +12,15 @@ data migration.
 ## How it works
 
 ```
-WhatsApp ──webhook──▶ /v1/webhooks/whatsapp ──▶ inbound queue ──▶ worker
-                       (verify signature,          (in-process      │
-                        dedupe, store, 200)         for the MVP)    ▼
+WhatsApp ─▶ Twilio ──webhook──▶ /v1/webhooks/twilio/whatsapp ──▶ inbound queue ──▶ worker
+                                 (verify signature, dedupe,        (in-process      │
+                                  store, empty TwiML 200)           for the MVP)    ▼
                                                            AI orchestrator ──▶ Claude on Bedrock
                                                                  │  ▲            (tool use)
                                                      tool calls  ▼  │ results
                                               catalog · cart/pricing · order engine
                                                                  │
-                                          order events (outbox) ─┴─▶ notifications ──▶ WhatsApp
+                                          order events (outbox) ─┴─▶ notifications ──▶ Twilio ─▶ WhatsApp
 Kitchen / owner ──▶ admin & staff API (/v1/restaurants/...)
 ```
 
@@ -46,8 +46,11 @@ Design rules the code follows:
 - **Grounded replies.** Every dollar amount in the assistant's reply must match the menu,
   the cart or a tool result; otherwise the model is asked to rewrite once, then a safe
   fallback is sent.
-- **Channel-independent core.** WhatsApp is an adapter (`app/integrations/whatsapp`) that
-  produces a neutral `InboundMessage` and renders an `OutboundMessage`.
+- **Channel-independent core.** WhatsApp reaches the app through a provider adapter that
+  produces a neutral `InboundMessage` and renders an `OutboundMessage`. Twilio Programmable
+  Messaging (`app/integrations/twilio`) is the default; the Meta Cloud API adapter
+  (`app/integrations/whatsapp`) is kept behind the same interface and selected with
+  `WHATSAPP_PROVIDER=meta`. Nothing behind the adapter knows which one is in use.
 - **Tenant ids come from the session, never from the model**, so a prompt injection cannot
   reach another tenant's data.
 - **One state machine** (`app/services/order_state.py`) for every status change, with an
@@ -80,8 +83,9 @@ app/
     guardrails.py         price grounding check
     safety.py             PII masking, content moderation, customer-text wrapping
     fake_llm.py           scripted/echo models for tests and offline runs
-  integrations/whatsapp/  Cloud API client, webhook parsing and signature verification
-  channels/types.py       channel-neutral message types
+  integrations/twilio/    Twilio adapter (default): REST client, webhook parsing, signature check
+  integrations/whatsapp/  Meta Cloud API adapter (WHATSAPP_PROVIDER=meta)
+  channels/types.py       channel-neutral message types shared by both adapters
   worker/                 inbound queue and message processor
   api/routes/             webhooks, restaurants, menu, orders & conversations, health
 alembic/                  migrations (schema + row-level security policies + grants)
@@ -94,7 +98,7 @@ tests/                    pytest suite (runs against real PostgreSQL)
 Requirements: Docker with Compose v2.
 
 ```bash
-cp .env.example .env          # fill in AWS and WhatsApp values (see below)
+cp .env.example .env          # fill in AWS and Twilio values (see below)
 docker compose up --build     # Postgres, migrations + seed, then the API on :8000
 ```
 
@@ -136,27 +140,79 @@ ruff check . && ruff format --check . && mypy app
 | `BEDROCK_MODEL_ID` | no | `amazon.nova-micro-v1:0` | Bedrock model or inference profile. `amazon.nova-*` IDs use the Converse API; Claude IDs (e.g. `us.anthropic.claude-sonnet-5-5`) use the Messages API. |
 | `BEDROCK_EFFORT` | no | `low` | Claude 5.x effort level (`low` to `max`); ignored for Nova and older Claude models. |
 | `BEDROCK_MAX_TOKENS` | no | `8000` | Output cap per model call. |
-| `WHATSAPP_ACCESS_TOKEN` | yes | | Cloud API token (system user token for production). |
-| `WHATSAPP_APP_SECRET` | yes | | Meta app secret, used to verify `X-Hub-Signature-256`. |
-| `WHATSAPP_VERIFY_TOKEN` | yes | | Any random string; enter the same value in the Meta webhook settings. |
-| `WHATSAPP_API_VERSION` | no | `v27.0` | Graph API version. |
+| `WHATSAPP_PROVIDER` | no | `twilio` | `twilio` or `meta`. Only the selected provider's webhook routes are served. |
 | `WHATSAPP_SEND_ENABLED` | no | `true` | `false` logs outbound messages instead of sending them. |
-| `SEED_WHATSAPP_PHONE_NUMBER_ID` | for seed | | Your WhatsApp phone number id, linked to the sample restaurant. |
+| `TWILIO_ACCOUNT_SID` | yes | | Account SID (`AC` + 32 hex characters). Until it is a real SID nothing is sent. |
+| `TWILIO_AUTH_TOKEN` | yes | | Auth token: authenticates sends and verifies `X-Twilio-Signature`. |
+| `TWILIO_WEBHOOK_URL` | behind a proxy | request URL | The exact public inbound URL configured in Twilio, `https://<host>/v1/webhooks/twilio/whatsapp`. |
+| `TWILIO_STATUS_CALLBACK_URL` | for delivery reports | | The exact public status URL, `https://<host>/v1/webhooks/twilio/status`. Sent as `StatusCallback` with every message. |
+| `TWILIO_VERIFY_SIGNATURE` | no | `true` | Must stay `true` in production (the app refuses to start otherwise). |
+| `TWILIO_CONNECTIVITY_TEST_REPLY` | no | | Connectivity test: answer every inbound message with this text and store nothing. |
+| `SEED_TWILIO_WHATSAPP_NUMBER` | for seed | `whatsapp:+14155238886` | The Twilio sender linked to the sample restaurant. Default is the shared Sandbox number. |
 | `SEED_STAFF_ALERT_WHATSAPP` | no | | Comma-separated numbers that get new-order alerts. |
+| `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_APP_SECRET`, `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_API_VERSION`, `SEED_WHATSAPP_PHONE_NUMBER_ID` | only with `meta` | | Meta Cloud API credentials and the phone number id. |
 | `LOG_LEVEL`, `LOG_JSON` | no | `INFO`, `false` | Logging. Use JSON in deployed environments. |
 
-## Connecting WhatsApp
+## Connecting WhatsApp (Twilio)
 
-1. In the [Meta developer console](https://developers.facebook.com/), create an app with the
-   WhatsApp product and note the **phone number id**, **access token** and **app secret**.
-2. Put them in `.env` and set `SEED_WHATSAPP_PHONE_NUMBER_ID`, then re-run
-   `python -m scripts.seed --reset` (or `POST /v1/restaurants/{id}/channels`).
-3. Expose the API over HTTPS (for local testing, a tunnel such as ngrok or cloudflared) and
-   set the webhook URL to `https://<host>/v1/webhooks/whatsapp` with your
-   `WHATSAPP_VERIFY_TOKEN`. Subscribe to the `messages` field.
-4. Message your test number. Order status updates outside WhatsApp's 24-hour window need
-   approved templates; map them in the restaurant's `settings.whatsapp_templates`
-   (for example `{"order_ready": "order_ready", "language": "en_US"}`).
+Development uses the Twilio WhatsApp Sandbox: one shared number, `+1 415 523 8886`, that
+only reaches people who have joined your Sandbox.
+
+1. Create a Twilio account and open **Messaging > Try it out > Send a WhatsApp message** in
+   the [Twilio Console](https://console.twilio.com/) to activate the Sandbox.
+2. Put the **Account SID** and **Auth Token** (Console > Account Info) in `.env` as
+   `TWILIO_ACCOUNT_SID` and `TWILIO_AUTH_TOKEN`.
+3. Expose the API over HTTPS, for example `ngrok http 8000`.
+4. In the Sandbox settings set **When a message comes in** to
+   `https://<host>/v1/webhooks/twilio/whatsapp` and **Status callback URL** to
+   `https://<host>/v1/webhooks/twilio/status`, both `POST`. Put the same two URLs in `.env`
+   as `TWILIO_WEBHOOK_URL` and `TWILIO_STATUS_CALLBACK_URL`. Twilio signs each request with
+   the URL it called, so they must match character for character.
+5. Link the Sandbox number to the restaurant. `python -m scripts.seed` does this for the
+   sample restaurant (also when it already exists); for any other restaurant call
+   `POST /v1/restaurants/{id}/channels` with `{"external_id": "whatsapp:+14155238886"}`.
+6. From each test phone, send `join <your sandbox code>` to the Sandbox number. Then message
+   it normally.
+
+**Check the connection first.** Set `TWILIO_CONNECTIVITY_TEST_REPLY=Pingora is connected`,
+restart, and send any message: the reply comes straight back from the webhook as TwiML, which
+proves the tunnel, the URL and the signature check without involving the database, the model or
+outbound credentials. Clear the variable again to take orders; from then on every reply goes
+out through Twilio's REST API.
+
+How the adapter behaves:
+
+- **Signatures.** Every request is checked with Twilio's own validator
+  (`twilio.request_validator`) and must carry your Account SID. A failed check answers 403
+  and logs `twilio.signature_invalid` with the URL it validated against.
+- **Duplicates.** A message is stored once per `MessageSid`; a redelivered webhook is
+  acknowledged and ignored.
+- **Replies.** Free-form text inside WhatsApp's 24-hour customer service window. A reply
+  longer than Twilio's 1,600-character limit is sent as several messages, split at line
+  breaks. Confirm / Edit are shown as "Reply 'Confirm order'" hints, and typing that (or a
+  plain yes) confirms the order.
+- **Outside the 24-hour window** WhatsApp only accepts approved templates. Map each status to
+  the template's Twilio Content SID in the restaurant's `settings.whatsapp_templates`, for
+  example `{"order_ready": "HXxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}`. The order number is passed as
+  variable `{{1}}`. Without a mapping the update is skipped and logged.
+- **Delivery reports** update `message.delivery_status` and only ever move it forward
+  (`sent` → `delivered` → `read`), because Twilio does not guarantee their order.
+
+Sandbox limits to expect: each tester must join, and rejoin after three days; the Sandbox
+sends at most one message every three seconds; custom templates are not available. Staff
+alert numbers (`SEED_STAFF_ALERT_WHATSAPP`) must have joined the Sandbox too.
+
+Production needs a registered WhatsApp sender in place of the Sandbox number (connect it with
+`POST /v1/restaurants/{id}/channels`), approved templates, and one Twilio account for all
+senders: per-restaurant subaccounts and credentials are not implemented yet.
+
+### Using the Meta Cloud API instead
+
+Set `WHATSAPP_PROVIDER=meta`, fill in `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_APP_SECRET` and
+`WHATSAPP_VERIFY_TOKEN`, connect the restaurant to its **phone number id**
+(`SEED_WHATSAPP_PHONE_NUMBER_ID`, or `POST /v1/restaurants/{id}/channels`), and point the Meta
+webhook at `https://<host>/v1/webhooks/whatsapp` with the `messages` field subscribed. Templates
+in `settings.whatsapp_templates` are then Meta template names, with `"language": "en_US"`.
 
 ## Enabling the model on Bedrock
 
@@ -181,7 +237,9 @@ All admin/staff routes need `X-Admin-Api-Key`. Interactive docs at `/docs`.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET / POST | `/v1/webhooks/whatsapp` | Meta verification handshake / inbound messages and statuses |
+| POST | `/v1/webhooks/twilio/whatsapp` | Twilio: inbound WhatsApp messages (answers with TwiML) |
+| POST | `/v1/webhooks/twilio/status` | Twilio: delivery reports for the messages we send |
+| GET / POST | `/v1/webhooks/whatsapp` | Meta (`WHATSAPP_PROVIDER=meta` only): verification handshake / inbound messages and statuses |
 | POST / GET | `/v1/admin/tenants` | Create / list tenants |
 | GET / POST | `/v1/restaurants` | List / create restaurants |
 | GET / PATCH | `/v1/restaurants/{rid}` | Profile, tax, prep time, persona, settings |

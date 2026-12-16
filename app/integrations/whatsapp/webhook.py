@@ -1,13 +1,12 @@
-"""Parsing and verification of WhatsApp Cloud API webhooks."""
+"""Parsing and verification of WhatsApp Cloud API (Meta) webhooks."""
 
 from __future__ import annotations
 
 import hashlib
 import hmac
-from dataclasses import dataclass
 from typing import Any
 
-from app.channels.types import InboundMessage
+from app.channels.types import InboundMessage, ParsedWebhook, StatusUpdate
 
 
 def verify_signature(app_secret: str, body: bytes, header_value: str | None) -> bool:
@@ -16,20 +15,6 @@ def verify_signature(app_secret: str, body: bytes, header_value: str | None) -> 
         return False
     expected = hmac.new(app_secret.encode(), body, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, header_value.removeprefix("sha256="))
-
-
-@dataclass(frozen=True)
-class StatusUpdate:
-    phone_number_id: str
-    channel_message_id: str
-    status: str  # sent | delivered | read | failed
-    recipient_id: str | None
-
-
-@dataclass
-class ParsedWebhook:
-    messages: list[InboundMessage]
-    statuses: list[StatusUpdate]
 
 
 def _normalize(message: dict[str, Any]) -> tuple[str, str, str | None]:
@@ -90,7 +75,7 @@ def parse_webhook(body: dict[str, Any]) -> ParsedWebhook:
             for status in value.get("statuses", []):
                 statuses.append(
                     StatusUpdate(
-                        phone_number_id=phone_number_id,
+                        channel_account_external_id=phone_number_id,
                         channel_message_id=status.get("id", ""),
                         status=status.get("status", ""),
                         recipient_id=status.get("recipient_id"),

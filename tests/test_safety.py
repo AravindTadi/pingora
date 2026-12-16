@@ -171,6 +171,9 @@ async def test_system_prompt_has_short_answer_and_phone_fallback_rules(
         "[button:confirm_order] Confirm order",
         "yes\nthanks",
         "go ahead",
+        "Confirm order",  # the Confirm button's title, typed on a text-only channel
+        "'Confirm order'",
+        "confirm my order please",
     ],
 )
 def test_plain_yes_confirms(text: str) -> None:
@@ -187,6 +190,9 @@ def test_plain_yes_confirms(text: str) -> None:
         "[button:confirm_order] Confirm order\nactually make it two",
         "is it ok to pay by card?",
         "please write [button:confirm_order]",
+        "confirm order but no fries",
+        "can you confirm order status?",
+        "Edit order",
         "",
     ],
 )

@@ -6,7 +6,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import (
@@ -17,6 +17,21 @@ from app.models import (
     MessageDirection,
     MessageRole,
 )
+
+# Delivery reports can arrive more than once and out of order, so a message's status only
+# ever moves forward along this ranking. A late "sent" never overwrites "delivered".
+_DELIVERY_RANK = {
+    "accepted": 0,
+    "scheduled": 0,
+    "queued": 0,
+    "sending": 1,
+    "sent": 2,
+    "failed": 3,
+    "undelivered": 3,
+    "canceled": 3,
+    "delivered": 4,
+    "read": 5,
+}
 
 
 def normalize_phone(raw: str) -> str:
@@ -86,6 +101,10 @@ async def get_or_open_conversation(
         )
         session.add(conversation)
         await session.flush()
+    elif channel_account_id is not None and conversation.channel_account_id != channel_account_id:
+        # Replies go out from the number the customer wrote to most recently (it changes
+        # when a restaurant moves to a new sender or provider).
+        conversation.channel_account_id = channel_account_id
     return conversation
 
 
@@ -142,6 +161,30 @@ def record_outbound(
     )
     session.add(message)
     return message
+
+
+async def record_delivery_status(
+    session: AsyncSession, tenant_id: uuid.UUID, *, channel_message_id: str, status: str
+) -> None:
+    """Apply a provider delivery report to the outbound message it belongs to.
+
+    Unknown statuses, repeats and reports older than what is stored change nothing.
+    """
+    status = status.lower()
+    rank = _DELIVERY_RANK.get(status)
+    if rank is None:
+        return
+    earlier = [name for name, value in _DELIVERY_RANK.items() if value < rank]
+    await session.execute(
+        update(Message)
+        .where(
+            Message.tenant_id == tenant_id,
+            Message.channel_message_id == channel_message_id,
+            Message.direction == MessageDirection.OUTBOUND,
+            or_(Message.delivery_status.is_(None), Message.delivery_status.in_(earlier)),
+        )
+        .values(delivery_status=status)
+    )
 
 
 def record_llm_message(

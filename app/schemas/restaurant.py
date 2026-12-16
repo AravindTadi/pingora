@@ -108,9 +108,25 @@ class PauseRequest(BaseModel):
 
 
 class ChannelAccountCreate(BaseModel):
-    external_id: str = Field(..., description="WhatsApp phone_number_id")
+    external_id: str = Field(
+        ...,
+        description=(
+            "The WhatsApp sender that receives customer messages. With Twilio: the sender's number, "
+            "e.g. 'whatsapp:+14155238886' or '+14155238886'. With the Meta Cloud API: the "
+            "phone_number_id. Stored as digits only."
+        ),
+    )
     display_phone: str | None = None
     channel: str = "whatsapp"
+
+    @field_validator("external_id")
+    @classmethod
+    def _digits_only(cls, value: str) -> str:
+        """Store one spelling of the sender, the one webhooks are matched against."""
+        digits = "".join(ch for ch in value.strip().removeprefix("whatsapp:") if ch.isdigit())
+        if not 5 <= len(digits) <= 32:
+            raise ValueError("external_id must be a WhatsApp number or phone_number_id (5 to 32 digits)")
+        return digits
 
 
 class ChannelAccountOut(ORMModel):
