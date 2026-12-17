@@ -15,6 +15,7 @@ from app.ai.fake_llm import text_response, tool_call
 from app.config import get_settings
 from app.db.session import get_sessionmaker, set_tenant
 from app.models import Conversation, Message
+from tests.conftest import new_wa_id
 
 # With Meta the channel account's external_id is the phone_number_id. Routing only
 # compares the stored value, so the seeded account serves both providers' tests.
@@ -94,7 +95,7 @@ async def test_twilio_routes_are_not_served_with_meta(meta_harness) -> None:  # 
 
 async def test_inbound_message_is_answered_and_deduped(meta_harness) -> None:  # type: ignore[no-untyped-def]
     client, llm, sender, app = meta_harness
-    wa_id = "1512555" + str(uuid.uuid4().int)[:4]
+    wa_id = new_wa_id()
     llm.queue(
         tool_call("search_menu", {"tags": ["vegetarian"], "query": "burger"}),
         text_response("Our Black Bean Veggie Burger is $13.99. Want one?"),

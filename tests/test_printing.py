@@ -20,7 +20,7 @@ from app.main import create_app
 from app.models import Conversation, Order, PrintJob, PrintStation, Restaurant
 from app.services import cart as cart_service
 from app.services import catalog, conversations, orders, printing
-from tests.conftest import CHICAGO, OPEN_NOW
+from tests.conftest import CHICAGO, OPEN_NOW, new_wa_id
 
 ADMIN = {"X-Admin-Api-Key": "test-admin-key"}
 
@@ -63,7 +63,7 @@ async def _station(client: httpx.AsyncClient, rid: uuid.UUID, name: str = "Front
 
 async def _place_order(rid: uuid.UUID) -> tuple[uuid.UUID, str]:
     """Place and commit an order the way the AI does. Returns (order id, customer phone)."""
-    wa_id = "1512555" + str(uuid.uuid4().int)[:4]
+    wa_id = new_wa_id()
     async with get_sessionmaker()() as s:
         r = await s.get(Restaurant, rid)
         assert r is not None
