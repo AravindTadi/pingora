@@ -10,6 +10,7 @@ from app.ai.orchestrator import PRICE_FALLBACK_REPLY, Orchestrator, TurnInput
 from app.ai.tools import tool_definitions
 from app.config import get_settings
 from app.models import Conversation, Customer, Message, Order, Restaurant
+from app.services import conversations
 from tests.conftest import OPEN_NOW
 
 
@@ -67,6 +68,8 @@ async def test_full_order_flow(
     first_request = llm.requests[0]
     assert first_request["system"][0]["cache_control"] == {"type": "ephemeral"}
     assert "<context>" in first_request["messages"][-1]["content"][0]["text"]
+    assert result.summary_fingerprint is not None
+    await conversations.mark_summary_sent(session, conversation, result.summary_fingerprint, OPEN_NOW)
 
     # Turn 2: customer taps Confirm; place_order passes the gate.
     llm.queue(tool_call("place_order"), text_response("You're all set!"))

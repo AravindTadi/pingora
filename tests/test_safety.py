@@ -9,12 +9,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai import safety
 from app.ai.fake_llm import ScriptedLLM, text_response, tool_call
-from app.ai.orchestrator import MODERATION_REPLY, Orchestrator, TurnInput
+from app.ai.orchestrator import MODERATION_REPLY, Orchestrator, TurnInput, TurnResult
 from app.ai.prompts import build_system_prompt
 from app.ai.tools import is_confirmation
 from app.config import get_settings
 from app.models import Conversation, Customer, Restaurant
-from app.services import catalog
+from app.services import catalog, conversations
 from tests.conftest import OPEN_NOW
 
 
@@ -200,6 +200,12 @@ def test_anything_more_than_yes_does_not_confirm(text: str) -> None:
     assert not is_confirmation(text)
 
 
+async def _sent(session: AsyncSession, conversation: Conversation, result: TurnResult) -> None:
+    """What the worker does once the summary is on its way to the customer."""
+    assert result.summary_fingerprint is not None
+    await conversations.mark_summary_sent(session, conversation, result.summary_fingerprint, OPEN_NOW)
+
+
 async def _reviewed_cart(
     orch: Orchestrator,
     llm: ScriptedLLM,
@@ -216,6 +222,7 @@ async def _reviewed_cart(
     )
     result = await orch.run_turn(session, _turn(restaurant, conversation, customer, "fries asap"))
     assert result.effects.review_quote is not None
+    await _sent(session, conversation, result)
 
 
 async def test_yes_with_a_change_does_not_place_the_order(
@@ -267,6 +274,7 @@ async def test_summary_is_shown_even_if_the_model_skips_review(
     assert "auto_review" in result.notes
     assert [b.id for b in result.outbound.buttons] == ["confirm_order", "edit_order"]  # type: ignore[union-attr]
     assert "Total:" in result.outbound.text  # type: ignore[union-attr]
+    await _sent(session, conversation, result)
     # A turn that does not touch the cart does not repeat the summary.
     llm.queue(text_response("Payment is at the counter with cash or card."))
     result = await orch.run_turn(session, _turn(restaurant, conversation, customer, "can I pay by card?"))

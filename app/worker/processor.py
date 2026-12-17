@@ -33,7 +33,7 @@ class InboundProcessor:
         async with self._sessionmaker() as session:
             await set_tenant(session, job.tenant_id)
             try:
-                outbound, account, recipient, conversation = await self._process(session, job)
+                outbound, account, recipient, conversation, summary = await self._process(session, job)
             except Exception:
                 await session.rollback()
                 raise  # the queue retries; after the last attempt it calls on_dead_letter
@@ -53,6 +53,10 @@ class InboundProcessor:
             result = await self._sender.send(account=account, recipient_id=recipient, message=outbound)
             out_row.channel_message_id = result.channel_message_id
             out_row.delivery_status = "sent" if result.ok else "failed"
+            if summary and result.ok:
+                # Only now can the customer confirm it. A send that failed or crashed leaves
+                # the summary unconfirmable, and the next attempt to order shows it again.
+                await conversations.mark_summary_sent(session, conversation, summary, datetime.now(UTC))
             await session.commit()
 
     async def _process(self, session: AsyncSession, job: InboundJob):  # type: ignore[no-untyped-def]
@@ -63,7 +67,7 @@ class InboundProcessor:
         conversation = await conversations.get_conversation(session, job.tenant_id, job.conversation_id)
         pending = await conversations.pending_inbound(session, conversation)
         if not pending:
-            return None, None, "", conversation  # already handled together with an earlier job
+            return None, None, "", conversation, None  # already handled together with an earlier job
 
         # channel_account is outside row-level security and carries credentials, so the
         # tenant is checked here explicitly: a reply can only ever use its own tenant's sender.
@@ -92,7 +96,7 @@ class InboundProcessor:
 
         if conversation.ai_paused:
             log.info("worker.ai_paused", conversation_id=str(conversation.id))
-            return None, sender_account, recipient, conversation
+            return None, sender_account, recipient, conversation, None
 
         restaurant = await catalog.get_restaurant(session, conversation.restaurant_id)
         result = await self._orchestrator.run_turn(
@@ -108,7 +112,7 @@ class InboundProcessor:
             notes=result.notes,
             placed_order=result.effects.placed_order.order_number if result.effects.placed_order else None,
         )
-        return result.outbound, sender_account, recipient, conversation
+        return result.outbound, sender_account, recipient, conversation, result.summary_fingerprint
 
     async def on_dead_letter(self, job: InboundJob) -> None:
         """All retries failed: tell the customer instead of leaving them on read."""

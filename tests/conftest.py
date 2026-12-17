@@ -125,7 +125,7 @@ async def restaurant(session: AsyncSession) -> Restaurant:
 
 @pytest_asyncio.fixture
 async def customer(session: AsyncSession, restaurant: Restaurant) -> Customer:
-    wa_id = "1512555" + str(uuid.uuid4().int)[:4]
+    wa_id = new_wa_id()
     return await conversations.upsert_customer(session, restaurant.tenant_id, wa_id=wa_id, name="Jordan")
 
 
@@ -232,6 +232,15 @@ def new_account_sid() -> str:
 
 def new_number(prefix: str = "1737") -> str:
     return prefix + str(uuid.uuid4().int)[:7]
+
+
+def new_wa_id() -> str:
+    """A WhatsApp id no earlier test can have committed.
+
+    Several tests commit customers and conversations, and a customer's active conversation
+    is reused by number, so a repeated number leaks one test's messages into another's.
+    """
+    return "1512555" + str(uuid.uuid4().int)[:7]
 
 
 async def create_tenant(client: httpx.AsyncClient, name: str) -> tuple[str, str]:

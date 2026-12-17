@@ -19,6 +19,7 @@ from app.integrations.twilio.webhook import EMPTY_TWIML
 from app.main import create_app
 from app.models import Cart, ChannelAccount, Conversation, Message, Restaurant
 from app.services import conversations
+from tests.conftest import new_wa_id
 
 ADMIN = {"X-Admin-Api-Key": "test-admin-key"}
 ACCOUNT_SID = "AC" + "0123456789abcdef" * 2
@@ -39,7 +40,7 @@ async def _restaurant_id() -> uuid.UUID:
 
 
 def _wa_id() -> str:
-    return "1512555" + str(uuid.uuid4().int)[:4]
+    return new_wa_id()
 
 
 def _sid() -> str:

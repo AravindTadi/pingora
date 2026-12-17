@@ -35,6 +35,34 @@ _DELIVERY_RANK = {
 }
 
 
+# Conversation.state keys for the order summary awaiting the customer's confirmation: the
+# fingerprint of the cart it showed, and when it was sent. Without the time it was never sent.
+PENDING_KEY = "pending_confirmation"
+PENDING_AT_KEY = "pending_confirmation_at"
+
+
+async def mark_summary_sent(
+    session: AsyncSession, conversation: Conversation, fingerprint: str, sent_at: datetime
+) -> None:
+    """Allow the customer to confirm the summary that has now been sent to them.
+
+    Conditional on the fingerprint, in one statement: if another turn has replaced or
+    cleared the pending summary while this one was being sent, nothing changes.
+    """
+    await session.flush()
+    await session.execute(
+        update(Conversation)
+        .where(
+            Conversation.tenant_id == conversation.tenant_id,
+            Conversation.id == conversation.id,
+            Conversation.state[PENDING_KEY].astext == fingerprint,
+        )
+        .values(state=Conversation.state.concat({PENDING_AT_KEY: sent_at.isoformat()}))
+        .execution_options(synchronize_session=False)
+    )
+    await session.refresh(conversation, ["state"])
+
+
 def normalize_phone(raw: str) -> str:
     """WhatsApp ids are digits with country code; store E.164 (+15125550123)."""
     digits = "".join(ch for ch in raw if ch.isdigit())
