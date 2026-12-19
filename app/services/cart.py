@@ -18,7 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Cart, Conversation, MenuItem, MenuItemOption, MenuItemOptionGroup, Restaurant
-from app.services import catalog, hours
+from app.services import catalog, hours, pos_orders
 from app.services.errors import ItemUnavailable, NotFoundError, ValidationFailed
 from app.services.money import format_money, tax_on
 
@@ -68,6 +68,8 @@ class CartQuote:
     pickup_time_set: bool
     customer_name: str | None
     issues: list[str] = field(default_factory=list)
+    # "rate" = restaurant.tax_rate_bps; "pos" = tax and total came from the restaurant's POS.
+    tax_source: str = "rate"
 
     @property
     def is_empty(self) -> bool:
@@ -136,14 +138,14 @@ class CartQuote:
         rows = [f"• {ln.describe()} - {self.money(ln.line_total_minor)}" for ln in self.lines]
         tz = hours.local_now(restaurant).tzinfo
         pickup = hours.format_time(self.pickup_at.astimezone(tz)) if self.pickup_at else "ASAP"
-        rate = f"{self.tax_rate_bps / 100:g}%"
+        tax_label = "Tax" if self.tax_source == "pos" else f"Tax ({self.tax_rate_bps / 100:g}%)"
         return "\n".join(
             [
                 "*Your order*",
                 *rows,
                 "",
                 f"Subtotal: {self.money(self.subtotal_minor)}",
-                f"Tax ({rate}): {self.money(self.tax_minor)}",
+                f"{tax_label}: {self.money(self.tax_minor)}",
                 f"*Total: {self.money(self.total_minor)}*",
                 f"Pickup: {pickup}" + (f" for {self.customer_name}" if self.customer_name else ""),
                 "Payment: pay at the counter",
@@ -400,7 +402,7 @@ async def quote(session: AsyncSession, restaurant: Restaurant, cart: Cart | None
     subtotal = sum(ln.line_total_minor for ln in priced)
     tax = tax_on(subtotal, restaurant.tax_rate_bps)
     fees = 0
-    return CartQuote(
+    result = CartQuote(
         currency=restaurant.currency,
         lines=priced,
         subtotal_minor=subtotal,
@@ -413,3 +415,7 @@ async def quote(session: AsyncSession, restaurant: Restaurant, cart: Cart | None
         customer_name=cart.customer_name if cart else None,
         issues=issues,
     )
+    # A restaurant whose orders go to its POS: every line must exist there, and the POS's
+    # own tax and total replace ours when quoting is on. A no-op for everyone else.
+    await pos_orders.apply_to_quote(session, restaurant, result)
+    return result

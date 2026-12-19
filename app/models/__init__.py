@@ -22,6 +22,21 @@ from app.models.order import (
     PaymentMethod,
     PaymentStatus,
 )
+from app.models.pos import (
+    PosAuditLog,
+    PosCatalogSnapshot,
+    PosConnection,
+    PosConnectionStatus,
+    PosCreateStatus,
+    PosMenuLink,
+    PosOAuthAttempt,
+    PosOperation,
+    PosOperationStatus,
+    PosOperationType,
+    PosOrderLink,
+    PosPrintStatus,
+    PosProviderName,
+)
 from app.models.printing import PrintJob, PrintJobReason, PrintJobStatus, PrintStation
 from app.models.restaurant import (
     ChannelAccount,
@@ -35,7 +50,7 @@ from app.models.restaurant import (
 )
 
 # Tables NOT under row-level security: they are read before the tenant is known.
-ROUTING_TABLES = ("tenant", "restaurant", "channel_account")
+ROUTING_TABLES = ("tenant", "restaurant", "channel_account", "pos_connection")
 
 __all__ = [
     "ROUTING_TABLES",
@@ -66,6 +81,19 @@ __all__ = [
     "OutboxEvent",
     "PaymentMethod",
     "PaymentStatus",
+    "PosAuditLog",
+    "PosCatalogSnapshot",
+    "PosConnection",
+    "PosConnectionStatus",
+    "PosCreateStatus",
+    "PosMenuLink",
+    "PosOAuthAttempt",
+    "PosOperation",
+    "PosOperationStatus",
+    "PosOperationType",
+    "PosOrderLink",
+    "PosPrintStatus",
+    "PosProviderName",
     "PrintJob",
     "PrintJobReason",
     "PrintJobStatus",
