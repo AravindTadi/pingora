@@ -80,6 +80,9 @@ app/
     notifications.py      order-event notifications and the outbox relay
     access.py             principals, roles, permissions and tenant API keys
     onboarding.py         connecting a restaurant's WhatsApp number (provider-neutral)
+    pos_connections.py    Clover: connect (OAuth), settings, disconnect, audit
+    pos_menu.py           Clover: catalog snapshots and the menu mirror
+    pos_orders.py         Clover: order routing, create/verify/print operations, reconciliation
   ai/
     llm.py                LLM interface, Claude client (Anthropic SDK) and the model router
     nova.py               Amazon Nova client (Bedrock Converse API)
@@ -93,9 +96,10 @@ app/
                           per-sender credentials, and (separately) subaccount provisioning
   integrations/secrets.py secret store for per-restaurant credentials (AWS Secrets Manager)
   integrations/whatsapp/  Meta Cloud API adapter (WHATSAPP_PROVIDER=meta)
+  integrations/pos/       POS providers: a neutral contract and the Clover adapter (off by default)
   channels/types.py       channel-neutral message types shared by both adapters
-  worker/                 inbound queue and message processor
-  api/routes/             webhooks, restaurants, menu, orders & conversations, API keys, health
+  worker/                 inbound queue and message processor; the POS worker (Clover)
+  api/routes/             webhooks, restaurants, menu, orders & conversations, API keys, health, clover
 alembic/                  migrations (schema + row-level security policies + grants)
 scripts/seed.py           sample restaurant: "Maple Street Grill", Austin TX, 37 items
 tests/                    pytest suite (runs against real PostgreSQL)
@@ -161,6 +165,7 @@ ruff check . && ruff format --check . && mypy app
 | `SEED_TWILIO_WHATSAPP_NUMBER` | for seed | `whatsapp:+14155238886` | The Twilio sender linked to the sample restaurant. Default is the shared Sandbox number. |
 | `SEED_STAFF_ALERT_WHATSAPP` | no | | Comma-separated numbers that get new-order alerts. |
 | `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_APP_SECRET`, `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_API_VERSION`, `SEED_WHATSAPP_PHONE_NUMBER_ID` | only with `meta` | | Meta Cloud API credentials and the phone number id. |
+| `CLOVER_ENABLED` and the other `CLOVER_*` variables | no | off | The Clover POS integration. Everything is off by default; see [Clover POS](#clover-pos-optional-off-by-default) and [docs/clover-integration.md](docs/clover-integration.md). |
 | `LOG_LEVEL`, `LOG_JSON` | no | `INFO`, `false` | Logging. Use JSON in deployed environments. |
 
 ## Connecting WhatsApp (Twilio)
@@ -377,6 +382,9 @@ Admin and staff routes need the platform key (`X-Admin-Api-Key`) or a tenant API
 | GET | `/v1/restaurants/{rid}/print-jobs?order_id=` | Print history |
 | POST | `/v1/restaurants/{rid}/orders/{oid}/print` | Print the receipt again |
 | GET | `/v1/restaurants/{rid}/orders/{oid}/receipt` | Receipt content for an order |
+| GET / POST / PATCH | `/v1/restaurants/{rid}/integrations/clover[/connect, /settings, /sync, /menu, /order-types, /disconnect]` | Clover connection (only with `CLOVER_ENABLED`); see [docs/clover-integration.md](docs/clover-integration.md) |
+| GET / POST | `/v1/restaurants/{rid}/orders/{oid}/pos[/reconcile, /reprint, /resolve]` | Where an order stands in Clover; staff actions on it |
+| POST | `/v1/webhooks/clover` | Clover: "something changed" notifications (authenticated with `X-Clover-Auth`) |
 
 Order states: `placed → confirmed → (preparing) → ready → completed`, plus `rejected` and
 `cancelled`. Customers can cancel (through the AI) only before preparing starts.
@@ -394,8 +402,8 @@ Two kinds of caller:
 | Role | Can do |
 | --- | --- |
 | `staff` | Read the restaurant and menu, "86" an item, work orders, read and answer conversations, claim and report print jobs. |
-| `manager` | Everything `staff` can, plus the menu, hours, pause, restaurant settings, print stations, and seeing the connected numbers. |
-| `owner` | Everything `manager` can, plus the tenant's API keys (not with a key limited to one restaurant). |
+| `manager` | Everything `staff` can, plus the menu, hours, pause, restaurant settings, print stations, and seeing the connected numbers and the POS connection. |
+| `owner` | Everything `manager` can, plus the tenant's API keys (not with a key limited to one restaurant) and connecting, configuring or disconnecting a POS. |
 
 ```bash
 # The operator creates a tenant's first owner key. The token is shown once; only a hash is stored.
@@ -452,6 +460,20 @@ its connection right after printing), but it does not go missing. Reprints carry
 | `place_order` | Creates the order (only after confirmation) |
 | `get_order_status` / `cancel_order` | After placement |
 | `handoff_to_staff` | Flags the conversation for a human and pauses the AI |
+
+## Clover POS (optional, off by default)
+
+A restaurant that uses Clover can have its chat orders created in its own Clover account
+instead of printed through a print station: the menu is read from Clover, tax and total come
+from Clover, the order is created there once (unpaid, pay at pickup), read back and compared
+with what the customer confirmed, and Clover is asked to print it. An order goes one way or
+the other, never both, and restaurants that are not connected are unaffected.
+
+It is switched on in stages (`CLOVER_ENABLED`, then `CLOVER_QUOTE_ENABLED`,
+`CLOVER_CREATE_ORDERS_ENABLED`, `CLOVER_PRINT_ENABLED`), each also needing the owner's
+per-restaurant setting. The integration is tested against a fake Clover only; the points that
+need proof in a Clover sandbox before any merchant uses it, the setup steps, the API and the
+runbook are in [docs/clover-integration.md](docs/clover-integration.md).
 
 ## What is deliberately deferred
 

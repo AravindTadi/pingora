@@ -51,6 +51,8 @@ class Permission(StrEnum):
     CHANNELS_READ = "channels:read"
     CHANNELS_MANAGE = "channels:manage"  # platform only: binds provider credentials to a tenant
     API_KEYS_MANAGE = "api_keys:manage"
+    INTEGRATIONS_READ = "integrations:read"  # see the POS connection and its health
+    INTEGRATIONS_MANAGE = "integrations:manage"  # connect, configure and disconnect a POS
 
 
 _STAFF = frozenset(
@@ -71,8 +73,10 @@ _MANAGER = _STAFF | {
     Permission.MENU_WRITE,
     Permission.PRINTING_MANAGE,
     Permission.CHANNELS_READ,
+    Permission.INTEGRATIONS_READ,
 }
-_OWNER = _MANAGER | {Permission.API_KEYS_MANAGE}
+# Connecting a POS lets orders flow into the owner's own merchant account: owners only.
+_OWNER = _MANAGER | {Permission.API_KEYS_MANAGE, Permission.INTEGRATIONS_MANAGE}
 
 ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
     Role.STAFF: frozenset(_STAFF),

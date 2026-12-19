@@ -132,6 +132,8 @@ PrintingOperate = Annotated[Restaurant, Depends(restaurant_with(Permission.PRINT
 PrintingManage = Annotated[Restaurant, Depends(restaurant_with(Permission.PRINTING_MANAGE))]
 ChannelsRead = Annotated[Restaurant, Depends(restaurant_with(Permission.CHANNELS_READ))]
 ChannelsManage = Annotated[Restaurant, Depends(restaurant_with(Permission.CHANNELS_MANAGE))]
+IntegrationsRead = Annotated[Restaurant, Depends(restaurant_with(Permission.INTEGRATIONS_READ))]
+IntegrationsManage = Annotated[Restaurant, Depends(restaurant_with(Permission.INTEGRATIONS_MANAGE))]
 
 ApiKeysTenant = Annotated[Tenant, Depends(tenant_with(Permission.API_KEYS_MANAGE))]
 

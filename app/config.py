@@ -106,6 +106,40 @@ class Settings(BaseSettings):
     whatsapp_verify_token: SecretStr = SecretStr("")
     whatsapp_verify_signature: bool = True
 
+    # --- Clover POS (Platform REST API v3 + OAuth v2) -------------------------
+    # Off by default. Each step has its own switch so a merchant can be brought up in
+    # stages: read the menu, then create orders, then print. See docs/clover-integration.md.
+    clover_enabled: bool = False
+    clover_env: Literal["sandbox", "production"] = "sandbox"
+    # Leave empty to use Clover's hosts for clover_env. A value is accepted only when it is
+    # exactly one of those hosts, so a sandbox app can never be pointed at production.
+    clover_api_base_url: str = ""
+    clover_authorize_base_url: str = ""
+    clover_client_id: str = ""  # the Clover app ID
+    clover_client_secret: SecretStr = SecretStr("")
+    # The exact callback registered for the app: https://<host>/v1/integrations/clover/oauth/callback
+    clover_redirect_uri: str = ""
+    # Where the browser lands after the callback (a dashboard page). The outcome is added
+    # as ?clover=connected or ?clover=error&reason=<code>. Empty = a plain text answer.
+    clover_admin_return_url: str = ""
+    # The "Clover Auth Code" from the app's Webhooks settings, sent as X-Clover-Auth.
+    clover_webhook_auth_code: SecretStr = SecretStr("")
+    # Only while verifying the webhook URL in the Clover dashboard: accept the
+    # {"verificationCode": ...} request and show the code to the platform operator.
+    clover_webhook_setup_mode: bool = False
+    clover_user_agent: str = "Pingora/1.0"
+    clover_http_timeout_ms: int = 10000
+    clover_token_refresh_skew_seconds: int = 300
+    clover_oauth_attempt_ttl_minutes: int = 10
+    clover_quote_enabled: bool = False  # take tax and total from Clover's atomic checkout
+    clover_create_orders_enabled: bool = False
+    clover_print_enabled: bool = False
+    clover_menu_sync_interval_minutes: int = 30
+    clover_worker_poll_seconds: float = 2.0
+    # Sandbox only: a merchant-specific test token for first smoke tests without OAuth.
+    clover_sandbox_test_merchant_id: str = ""
+    clover_sandbox_test_access_token: SecretStr = SecretStr("")
+
     # --- Background work -----------------------------------------------------
     worker_concurrency: int = 4
     outbox_poll_interval_seconds: float = 2.0
@@ -128,6 +162,16 @@ class Settings(BaseSettings):
                 raise ValueError("TWILIO_VERIFY_SIGNATURE must be true in production")
             if self.twilio_connectivity_test_reply:
                 raise ValueError("TWILIO_CONNECTIVITY_TEST_REPLY must be empty in production")
+        if self.clover_enabled:
+            # Imported late: the Clover config module imports this one.
+            from app.integrations.pos.clover.config import CloverConfig
+
+            CloverConfig.from_settings(self)  # raises ValueError on a host/environment mismatch
+            if self.is_production and self.clover_webhook_setup_mode:
+                raise ValueError("CLOVER_WEBHOOK_SETUP_MODE must be false in production")
+            if self.clover_env == "production" and not self.is_production:
+                # A development or test deployment never talks to live merchants.
+                raise ValueError("CLOVER_ENV=production is only accepted when ENVIRONMENT=production")
         return self
 
     @property

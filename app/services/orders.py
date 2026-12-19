@@ -25,7 +25,7 @@ from app.models import (
     Restaurant,
 )
 from app.services import cart as cart_service
-from app.services import hours, printing
+from app.services import hours, pos_orders, printing
 from app.services.errors import (
     ConcurrencyConflict,
     InvalidTransition,
@@ -153,8 +153,13 @@ async def place_order_from_cart(
     cart_service.clear(cart)
     cart.generation += 1
     await session.flush()
-    # Same transaction as the order: an order can never exist without its receipt job.
-    await printing.enqueue_for_new_order(session, order)
+    # Exactly one fulfillment route, chosen now and never changed afterwards. Same
+    # transaction as the order: an order can never exist without its POS job or receipt job.
+    pos_route = await pos_orders.route_for(session, restaurant)
+    if pos_route is not None:
+        await pos_orders.enqueue_order(session, restaurant, order, pos_route, quote)
+    else:
+        await printing.enqueue_for_new_order(session, order)
     return order
 
 

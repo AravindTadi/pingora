@@ -45,6 +45,9 @@ class NotificationService:
         self._wa = sender
 
     async def handle(self, session: AsyncSession, event: OutboxEvent) -> None:
+        if event.event_type == "pos.action_required":
+            await self._alert_pos_problem(session, event)
+            return
         status = event.event_type.removeprefix("order.")
         order = await orders.get_order(session, event.tenant_id, event.aggregate_id)
         restaurant = await session.scalar(select(Restaurant).where(Restaurant.id == order.restaurant_id))
@@ -134,6 +137,28 @@ class NotificationService:
             row = conversations.record_outbound(session, conversation, text=text, role=MessageRole.SYSTEM)
             row.channel_message_id = result.channel_message_id
             row.delivery_status = "sent" if result.ok else "failed"
+
+    async def _alert_pos_problem(self, session: AsyncSession, event: OutboxEvent) -> None:
+        """An order sent to the POS needs a person: say so, with the code and nothing else."""
+        order = await orders.get_order(session, event.tenant_id, event.aggregate_id)
+        restaurant = await session.scalar(
+            select(Restaurant).where(Restaurant.tenant_id == event.tenant_id, Restaurant.id == order.restaurant_id)
+        )
+        if restaurant is None:
+            return
+        numbers: list[str] = (restaurant.settings or {}).get("staff_alert_whatsapp", [])
+        account = await self._channel_account(session, restaurant, None)
+        if not numbers or account is None:
+            log.warning("notify.pos_problem_unsent", reason=event.payload.get("reason"))
+            return
+        text = (
+            f"CHECK ORDER #{order.order_number}: it may not have reached Clover or the kitchen "
+            f"printer ({event.payload.get('reason')}). Look for it in Clover Orders and in the Pingora dashboard."
+        )
+        for number in numbers:
+            await self._wa.send(
+                account=account.sender_account(), recipient_id=number.lstrip("+"), message=OutboundMessage(text=text)
+            )
 
     async def _alert_staff(self, restaurant: Restaurant, account: ChannelAccount, order: Order, status: str) -> None:
         numbers: list[str] = (restaurant.settings or {}).get("staff_alert_whatsapp", [])

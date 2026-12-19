@@ -5,15 +5,19 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from app.ai.llm import LLMClient, build_llm_client
 from app.ai.orchestrator import Orchestrator
-from app.api.routes import access, health, menu, orders, printing, restaurants, webhooks
+from app.api.routes import access, clover, health, menu, orders, printing, restaurants, webhooks
 from app.channels.types import ChannelSender
 from app.config import Settings, get_settings
-from app.db.session import dispose_engine, init_engine
+from app.db.session import dispose_engine, get_sessionmaker, init_engine
+from app.integrations.pos import runtime as pos_runtime
+from app.integrations.pos.clover.service import CloverService
+from app.integrations.pos.types import PosError, ReauthRequired
 from app.integrations.secrets import DefaultSecretStore, SecretStore
 from app.integrations.twilio.client import TwilioWhatsAppClient
 from app.integrations.twilio.credentials import TwilioCredentialResolver
@@ -23,6 +27,7 @@ from app.logging_config import configure_logging, get_logger
 from app.services.errors import DomainError
 from app.services.notifications import NotificationService, OutboxRelay
 from app.services.onboarding import TwilioSubaccountOnboarding, WhatsAppOnboarding
+from app.worker.pos_worker import PosWorker
 from app.worker.processor import InboundProcessor
 from app.worker.queue import LocalQueue
 
@@ -36,6 +41,7 @@ def create_app(
     sender: ChannelSender | None = None,
     secret_store: SecretStore | None = None,
     onboarding: WhatsAppOnboarding | None = None,
+    clover_http: httpx.AsyncClient | None = None,
 ) -> FastAPI:
     settings = settings or get_settings()
     configure_logging(settings)
@@ -65,7 +71,17 @@ def create_app(
         queue = LocalQueue(processor.handle, settings.worker_concurrency, on_dead_letter=processor.on_dead_letter)
         relay = OutboxRelay(sessionmaker, NotificationService(channel_sender), settings.outbox_poll_interval_seconds)
 
+        # Clover POS: nothing is built, routed or polled unless the platform switched it on.
+        clover_service: CloverService | None = None
+        pos_worker: PosWorker | None = None
+        if settings.clover_enabled:
+            clover_service = CloverService(settings, secrets=secrets, sessionmaker=get_sessionmaker, http=clover_http)
+            pos_worker = PosWorker(sessionmaker, clover_service, settings)
+        pos_runtime.set_clover(clover_service)
+
         app.state.settings = settings
+        app.state.clover = clover_service
+        app.state.pos_worker = pos_worker
         app.state.sessionmaker = sessionmaker
         app.state.channel_sender = channel_sender
         app.state.twilio_credentials = twilio_credentials
@@ -76,6 +92,8 @@ def create_app(
         if settings.run_background_workers:
             queue.start()
             relay.start()
+            if pos_worker is not None:
+                pos_worker.start()
         log.info(
             "app.started",
             environment=settings.environment,
@@ -87,7 +105,10 @@ def create_app(
         finally:
             await queue.stop()
             await relay.stop()
-            for closable in (channel_sender, whatsapp_onboarding):
+            if pos_worker is not None:
+                await pos_worker.stop()
+            pos_runtime.set_clover(None)
+            for closable in (channel_sender, whatsapp_onboarding, clover_service):
                 close = getattr(closable, "aclose", None)
                 if close is not None:
                     await close()
@@ -104,6 +125,12 @@ def create_app(
     async def domain_error_handler(_: Request, exc: DomainError) -> JSONResponse:
         return JSONResponse(status_code=exc.http_status, content={"detail": exc.to_dict()})
 
+    @app.exception_handler(PosError)
+    async def pos_error_handler(_: Request, exc: PosError) -> JSONResponse:
+        # Clover refused or could not be reached. Only the safe code and message go out.
+        code = 409 if isinstance(exc, ReauthRequired) else 502
+        return JSONResponse(status_code=code, content={"detail": {"error": exc.code, "message": exc.message}})
+
     app.include_router(health.router)
     app.include_router(webhooks.router)
     app.include_router(restaurants.router)
@@ -111,6 +138,8 @@ def create_app(
     app.include_router(menu.router)
     app.include_router(orders.router)
     app.include_router(printing.router)
+    app.include_router(clover.router)
+    app.include_router(clover.public)
     return app
 
 
